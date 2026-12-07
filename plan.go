@@ -22,7 +22,10 @@ type fitProbe struct {
 	OT        string
 	SizeMiB   int64 // "projected to use N MiB" at the requested ctx
 	FreeMiB   int64 // "vs. N MiB of free/total memory"
-	Err       error
+	LoCtx     int   // second, smaller anchor ctx (0 = not probed)
+	LoSizeMiB int64 // "projected to use" at LoCtx; the difference of the two
+	// projections is the measured per-token memory growth
+	Err error
 }
 
 var fitLineRe = regexp.MustCompile(`projected to use (\d+) MiB of (?:device|host) memory vs\. (\d+) MiB of (?:free|total)(?: (?:device|host))? memory`)
@@ -112,25 +115,27 @@ func runFitParams(llamaBin, modelRef string, modelLocal bool, kv string, ctx, ma
 // Anchor: fit-params' projection at (kv, trainedCtx, 1 slot) minus the KV
 // part gives weights+compute, which is constant for the model.
 type memModel struct {
-	probes map[string]fitProbe // per kv type
-	res    *Resources
-	margin int64
-	osResv int64
-	envMiB int64              // planning envelope
-	kvMiB  map[string]float64 // MiB per token per kv type
-	wPlusC map[string]int64   // weights + compute, per kv type
-	anchor int                // ctx the projections were measured at
+	probes  map[string]fitProbe // per kv type
+	res     *Resources
+	margin  int64
+	osResv  int64
+	envMiB  int64              // planning envelope
+	kvMiB   map[string]float64 // MiB per token per kv type
+	wPlusC  map[string]int64   // weights + compute, per kv type
+	bounded map[string]bool    // kv whose memory does not scale with ctx
+	anchor  int                // ctx the projections were measured at
 }
 
 func newMemModel(res *Resources, m *ggufModel, probes []fitProbe, marginMiB, osReserveMiB int64, anchorCtx int) *memModel {
 	mm := &memModel{
-		probes: map[string]fitProbe{},
-		res:    res,
-		margin: marginMiB,
-		osResv: osReserveMiB,
-		kvMiB:  map[string]float64{},
-		wPlusC: map[string]int64{},
-		anchor: anchorCtx,
+		probes:  map[string]fitProbe{},
+		res:     res,
+		margin:  marginMiB,
+		osResv:  osReserveMiB,
+		kvMiB:   map[string]float64{},
+		wPlusC:  map[string]int64{},
+		bounded: map[string]bool{},
+		anchor:  anchorCtx,
 	}
 	var devFree int64
 	for _, p := range probes {
@@ -138,9 +143,32 @@ func newMemModel(res *Resources, m *ggufModel, probes []fitProbe, marginMiB, osR
 		if p.Err != nil || p.SizeMiB <= 0 {
 			continue
 		}
-		kt, _ := m.kvBytesPerToken(p.KV, p.KV)
-		mm.kvMiB[p.KV] = kt / (1024 * 1024)
-		mm.wPlusC[p.KV] = p.SizeMiB - int64(mm.kvMiB[p.KV]*float64(anchorCtx))
+		if p.LoSizeMiB > 0 && p.LoCtx > 0 && anchorCtx > p.LoCtx {
+			// measured slope: the growth between the two anchors, which is
+			// exact for linear-kv arches and ~0 for flat-kv ones; clamp at
+			// 0 (a negative means the large ctx spilled to host)
+			slope := float64(p.SizeMiB-p.LoSizeMiB) / float64(anchorCtx-p.LoCtx)
+			if slope < 0 {
+				slope = 0
+			}
+			mm.kvMiB[p.KV] = slope
+			mm.wPlusC[p.KV] = p.LoSizeMiB - int64(slope*float64(p.LoCtx))
+		} else {
+			kt, _ := m.kvBytesPerToken(p.KV, p.KV)
+			mm.kvMiB[p.KV] = kt / (1024 * 1024)
+			mm.wPlusC[p.KV] = p.SizeMiB - int64(mm.kvMiB[p.KV]*float64(anchorCtx))
+		}
+		// flat kv: the whole-anchor growth is a rounding error against the
+		// footprint (or the footprint does not cover the linear kv at all):
+		// this architecture does not store per-token kv that scales with
+		// ctx (bounded attention with constant recurrent state, e.g.
+		// inkling2). The linear model is unusable; the measured anchor
+		// footprint is the per-slot upper bound instead.
+		if mm.wPlusC[p.KV] <= 0 || mm.kvMiB[p.KV]*float64(anchorCtx) < float64(p.SizeMiB)*0.05 {
+			mm.bounded[p.KV] = true
+			mm.wPlusC[p.KV] = p.SizeMiB
+			mm.kvMiB[p.KV] = 0
+		}
 		if devFree == 0 || p.FreeMiB < devFree {
 			devFree = p.FreeMiB
 		}
@@ -161,7 +189,13 @@ func (mm *memModel) usable(kv string) bool {
 }
 
 // usageMiB estimates total memory for (kv, ctx, parallel slots).
+// Bounded kv does not scale with ctx; the anchor footprint is re-counted
+// per slot (weights are shared between slots, so this overestimates and
+// errs safe).
 func (mm *memModel) usageMiB(kv string, ctx, parallel int) int64 {
+	if mm.bounded[kv] {
+		return int64(parallel) * mm.wPlusC[kv]
+	}
 	return mm.wPlusC[kv] + int64(mm.kvMiB[kv]*float64(ctx)*float64(parallel))
 }
 
@@ -173,8 +207,19 @@ func (mm *memModel) fits(kv string, ctx, parallel int) (bool, int64) {
 
 // maxCtx is the largest ctx that fits for (kv, parallel slots). Usage is
 // linear in ctx, so this is exact: 0 when even one token would not fit.
+// Bounded kv is only measured at the anchor, so it can never be projected
+// beyond it: the anchor when the bound fits, else 0.
 func (mm *memModel) maxCtx(kv string, parallel int) int {
-	if !mm.usable(kv) || mm.kvMiB[kv] <= 0 {
+	if !mm.usable(kv) {
+		return 0
+	}
+	if mm.bounded[kv] {
+		if mm.envMiB-mm.margin-int64(parallel)*mm.wPlusC[kv] >= 0 {
+			return mm.anchor
+		}
+		return 0
+	}
+	if mm.kvMiB[kv] <= 0 {
 		return 0
 	}
 	room := mm.envMiB - mm.margin - mm.wPlusC[kv]
@@ -266,11 +311,23 @@ func cmdPlan(args []string) error {
 	for _, kv := range kvTypes {
 		fmt.Fprintf(os.Stderr, "fit-params: probing kv %s at ctx %d ...\n", kv, target)
 		fp := runFitParams(*llamaBin, *model, local, kv, target, int(*margin))
-		probes = append(probes, fp)
 		if fp.Err != nil {
+			probes = append(probes, fp)
 			fmt.Fprintf(os.Stderr, "  skipped: %v\n", fp.Err)
 			continue
 		}
+		// second, cheap anchor: the difference of the two projections is the
+		// per-token memory growth the architecture actually does. Flat-kv
+		// arches (bounded attention, recurrent state) grow nothing between
+		// the anchors, and the geometry-based linear model would mis-state
+		// their headroom and trade-offs.
+		if lo := minInt(target/4, 32768); lo >= 4096 && lo < target {
+			fmt.Fprintf(os.Stderr, "fit-params: probing kv %s at ctx %d (slope) ...\n", kv, lo)
+			if lp := runFitParams(*llamaBin, *model, local, kv, lo, int(*margin)); lp.Err == nil {
+				fp.LoCtx, fp.LoSizeMiB = lo, lp.SizeMiB
+			}
+		}
+		probes = append(probes, fp)
 		fmt.Fprintf(os.Stderr, "  -> fits=%v (fitted ctx %d, ngl %s, %d MiB used of %d MiB)\n",
 			fp.Fits, fp.Fitted, fp.NGl, fp.SizeMiB, fp.FreeMiB)
 	}
@@ -285,11 +342,11 @@ func cmdPlan(args []string) error {
 	// kv classification shared by primary selection and variant dedup.
 	// Class = floor(bits per element): q4_0 and iq4_nl are both the 4-bit
 	// class even though iq4_nl is a few percent smaller.
-	nKV := m.NKVHeads
-	if nKV <= 0 {
-		nKV = m.NHeads
+	if m.BlockCount <= 0 || m.kvHeads() <= 0 || m.NHeads <= 0 || m.NEmbd <= 0 {
+		return fmt.Errorf("model has no usable attention metadata (arch %q: blocks %d, heads %d, kv heads %d, embd %d); cannot size the kv cache",
+			m.Arch, m.BlockCount, m.NHeads, m.NKVHeads, m.NEmbd)
 	}
-	kvElems := float64(2 * m.BlockCount * nKV * (m.NEmbd / m.NHeads))
+	kvElems := float64(m.kvLayers()) * float64(m.kvHeads()) * float64(m.headDimK()+m.headDimV())
 	// bits per element of one cache: kt sums K+V and kvElems counts both
 	kvClass := func(kv string) int {
 		kt, err := m.kvBytesPerToken(kv, kv)
@@ -355,14 +412,20 @@ func cmdPlan(args []string) error {
 	var b strings.Builder
 	c := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 
+	// hybrid models carry kv in only a subset of their layers; make that
+	// visible or the kv sizing in the memory model looks unexplained
+	layers := fmt.Sprintf("%d layers", m.BlockCount)
+	if m.kvLayers() != m.BlockCount {
+		layers = fmt.Sprintf("%d layers (%d kv)", m.BlockCount, m.kvLayers())
+	}
 	c("# generated by llama-tune plan")
 	c("# model: %s", *model)
 	if m.MTP {
-		c("# arch: %s, %d layers, embd %d, trained ctx %d, gqa %d kv heads, mtp yes (%d nextn layer(s)), moe %v",
-			m.Arch, m.BlockCount, m.NEmbd, m.NContext, m.NKVHeads, m.NextNLayer, m.NExperts > 0)
+		c("# arch: %s, %s, embd %d, trained ctx %d, gqa %d kv heads, mtp yes (%d nextn layer(s)), moe %v",
+			m.Arch, layers, m.NEmbd, m.NContext, m.NKVHeads, m.NextNLayer, m.NExperts > 0)
 	} else {
-		c("# arch: %s, %d layers, embd %d, trained ctx %d, gqa %d kv heads, mtp %v, moe %v",
-			m.Arch, m.BlockCount, m.NEmbd, m.NContext, m.NKVHeads, m.MTP, m.NExperts > 0)
+		c("# arch: %s, %s, embd %d, trained ctx %d, gqa %d kv heads, mtp %v, moe %v",
+			m.Arch, layers, m.NEmbd, m.NContext, m.NKVHeads, m.MTP, m.NExperts > 0)
 	}
 	c("# hardware: %s", res.String())
 	c("# memory model: envelope %d MiB (margin %d, os reserve %d)", mm.envMiB, *margin, *osReserve)
@@ -374,9 +437,23 @@ func cmdPlan(args []string) error {
 		c("# fit kv=%s: requested %d -> fitted %d, %d MiB of %d MiB, ngl %s",
 			p.KV, p.Requested, p.Fitted, p.SizeMiB, p.FreeMiB, p.NGl)
 	}
+	var boundedKV []string
+	for _, p := range probes {
+		if mm.bounded[p.KV] {
+			boundedKV = append(boundedKV, p.KV)
+		}
+	}
+	if len(boundedKV) > 0 {
+		c("#")
+		c("# note: for %s the kv cache does not scale with ctx (this arch bounds", strings.Join(boundedKV, ", "))
+		c("# per-layer attention and carries long range in constant state), so")
+		c("# the trade-off math below re-uses the measured ctx-%d footprint per", ctxSize)
+		c("# slot - an upper bound; parallel slots above 1 are not probed.")
+		c("#")
+	}
 	if !baseOK {
 		c("#")
-		c("# WARNING: the baseline (%s kv at ctx %d) does not fit this envelope - every")
+		c("# WARNING: the baseline (%s kv at ctx %d) does not fit this envelope - every", primaryKV, ctxSize)
 		c("# speed candidate below is infeasible as written. Lower -os-reserve, raise")
 		c("# -margin, or pick a smaller ctx / coarser kv before running.")
 		c("#")

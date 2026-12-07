@@ -7,6 +7,8 @@ import (
 	"io"
 	"math"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -20,15 +22,24 @@ type ggufModel struct {
 	NContext   int64
 	NHeads     int64 // attention_head_count
 	NKVHeads   int64 // attention_kv_head_count (0 = MHA)
+	HeadDimK   int64 // attention_key_length, 0 if absent
+	HeadDimV   int64 // attention_value_length, 0 if absent
 	SlidingWin int64 // attention_sliding_window, -1 if absent
 	NExperts   int64 // ffn_expert_count, 0 if dense
 	NExpertSel int64 // ffn_expert_weights, experts active per token
+	NKVLayers  int64 // blocks that materialize a kv cache (0 = unknown)
 	FileType   string
 	NTensors   int64
-	HasNextN   bool // contains any .nextn. tensor
-	MTP        bool // has blk.<block_count-1>.nextn.eh_proj.weight, i.e. draft-mtp capable
+	HasNextN   bool  // contains any .nextn. tensor
+	MTP        bool  // has blk.<block_count-1>.nextn.eh_proj.weight, i.e. draft-mtp capable
 	NextNLayer int64 // nextn_predict_layers: how many blocks carry the MTP module
 }
+
+// kvBlockRe matches the kv tensors of a block. Fused qkv tensors do not
+// count: hybrid architectures (qwen35) project their linear-attention
+// layers through attn_qkv too, and only blocks with a k or v tensor carry
+// a per-token kv cache.
+var kvBlockRe = regexp.MustCompile(`^blk\.(\d+)\.(?:attn_k|attn_kv|attn_v)\.`)
 
 // scanGGUF reads only the GGUF metadata section (kv pairs + tensor info),
 // never the (multi-GB) tensor data that follows.
@@ -142,6 +153,16 @@ func scanGGUF(path string) (*ggufModel, error) {
 		}
 		return 0
 	}
+	// asScalar is asInt, but tolerates per-layer arrays: some architectures
+	// (inkling2_loop) store e.g. attention.head_count as one value per layer.
+	// The first element is the representative: a layer that differs is the
+	// outlier, and the memory model uses one head count for all layers anyway.
+	var asScalar = func(v any) int64 {
+		if arr, ok := v.([]any); ok && len(arr) > 0 {
+			return asInt(arr[0])
+		}
+		return asInt(v)
+	}
 
 	magic, err := u32()
 	if err != nil {
@@ -184,24 +205,28 @@ func scanGGUF(path string) (*ggufModel, error) {
 				m.Arch = s
 			}
 		case m.Arch + ".block_count":
-			m.BlockCount = asInt(val)
+			m.BlockCount = asScalar(val)
 		case m.Arch + ".embedding_length":
-			m.NEmbd = asInt(val)
+			m.NEmbd = asScalar(val)
 		case m.Arch + ".context_length":
-			m.NContext = asInt(val)
+			m.NContext = asScalar(val)
 		case m.Arch + ".attention.head_count":
-			m.NHeads = asInt(val)
+			m.NHeads = asScalar(val)
 		case m.Arch + ".attention.head_count_kv":
-			m.NKVHeads = asInt(val)
+			m.NKVHeads = asScalar(val)
+		case m.Arch + ".attention.key_length":
+			m.HeadDimK = asScalar(val)
+		case m.Arch + ".attention.value_length":
+			m.HeadDimV = asScalar(val)
 		case m.Arch + ".attention.sliding_window":
-			w := asInt(val)
+			w := asScalar(val)
 			if w > 0 {
 				m.SlidingWin = w
 			}
 		case m.Arch + ".expert_count":
-			m.NExperts = asInt(val)
+			m.NExperts = asScalar(val)
 		case m.Arch + ".expert_used_count":
-			m.NExpertSel = asInt(val)
+			m.NExpertSel = asScalar(val)
 		case "general.file_type":
 			if v, ok := val.(int64); ok {
 				m.FileType = ggmlTypeName(v)
@@ -209,12 +234,13 @@ func scanGGUF(path string) (*ggufModel, error) {
 		default:
 			// arch-prefixed, matched by suffix so key ordering does not matter
 			if strings.HasSuffix(key, ".nextn_predict_layers") {
-				m.NextNLayer = asInt(val)
+				m.NextNLayer = asScalar(val)
 			}
 		}
 	}
 
 	m.NTensors = int64(nTensors)
+	kvBlocks := map[uint64]bool{}
 	for i := uint64(0); i < nTensors; i++ {
 		name, err := readString()
 		if err != nil {
@@ -238,11 +264,17 @@ func scanGGUF(path string) (*ggufModel, error) {
 		if strings.Contains(name, ".nextn.") {
 			m.HasNextN = true
 		}
+		if m := kvBlockRe.FindStringSubmatch(name); m != nil {
+			if b, err := strconv.ParseUint(m[1], 10, 64); err == nil {
+				kvBlocks[b] = true
+			}
+		}
 		// same check common_speculative_types_from_gguf uses for draft-mtp
 		if m.BlockCount > 0 && name == fmt.Sprintf("blk.%d.nextn.eh_proj.weight", m.BlockCount-1) {
 			m.MTP = true
 		}
 	}
+	m.NKVLayers = int64(len(kvBlocks))
 
 	return m, nil
 }
@@ -263,17 +295,49 @@ func ggmlTypeName(v int64) string {
 	return fmt.Sprintf("type-%d", v)
 }
 
+// kvLayers is the number of layers that materialize a kv cache. Hybrid
+// models interleave linear-attention layers (ssm, gated delta, ...) that
+// keep only constant-size state, so their per-token kv is a fraction of
+// the whole block count; 0 from the tensor scan falls back to all blocks.
+func (m *ggufModel) kvLayers() int64 {
+	if m.NKVLayers > 0 {
+		return m.NKVLayers
+	}
+	return m.BlockCount
+}
+
+// kvHeads is the per-layer kv head count (MHA falls back to the q head count).
+func (m *ggufModel) kvHeads() int64 {
+	if m.NKVHeads > 0 {
+		return m.NKVHeads
+	}
+	return m.NHeads
+}
+
+// headDimK/headDimV are the K/V head dimensions: the explicit
+// attention.key_length/value_length when the model states them (some
+// architectures use a head dim that is not embd/heads), else the
+// embd/heads fallback.
+func (m *ggufModel) headDimK() int64 {
+	if m.HeadDimK > 0 {
+		return m.HeadDimK
+	}
+	return m.NEmbd / m.NHeads
+}
+
+func (m *ggufModel) headDimV() int64 {
+	if m.HeadDimV > 0 {
+		return m.HeadDimV
+	}
+	return m.NEmbd / m.NHeads
+}
+
 // kvBytesPerToken returns the KV cache size in bytes for one token at the
 // given cache types ("f16", "q8_0", "q4_0"), K and V combined, all layers.
 func (m *ggufModel) kvBytesPerToken(ck, cv string) (float64, error) {
-	nKV := m.NKVHeads
-	if nKV <= 0 {
-		nKV = m.NHeads
-	}
-	if nKV <= 0 || m.NEmbd <= 0 {
+	if m.kvHeads() <= 0 || m.NHeads <= 0 || m.NEmbd <= 0 {
 		return 0, fmt.Errorf("model has no attention metadata to estimate KV size")
 	}
-	headDim := m.NEmbd / m.NHeads
 	bK, err := kvBytesPerElem(ck)
 	if err != nil {
 		return 0, err
@@ -282,8 +346,9 @@ func (m *ggufModel) kvBytesPerToken(ck, cv string) (float64, error) {
 	if err != nil {
 		return 0, err
 	}
-	// (bK + bV) already covers both the K and the V cache
-	return float64(m.BlockCount) * float64(nKV) * float64(headDim) * (bK + bV), nil
+	// bK covers the K cache, bV the V cache
+	return float64(m.kvLayers()) * float64(m.kvHeads()) *
+		(float64(m.headDimK())*bK + float64(m.headDimV())*bV), nil
 }
 
 // bytes per element including block scale overhead (q4_0: 17 bytes per 32 elements)

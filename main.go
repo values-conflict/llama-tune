@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -49,6 +50,13 @@ func main() {
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)
+	}
+	// child processes (fit-params probes, benches, servers) can hard-abort
+	// on backend bugs or OOM; their core dumps are multi-GiB duplicates of
+	// the logs we already capture, and can fill the box's only disk. The
+	// limit is inherited by every process this tool spawns.
+	if err := syscall.Setrlimit(syscall.RLIMIT_CORE, &syscall.Rlimit{Cur: 0, Max: 0}); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not disable core dumps: %v\n", err)
 	}
 	var err error
 	switch os.Args[1] {
