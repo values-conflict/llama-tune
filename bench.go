@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -42,8 +44,9 @@ var benchBenign = map[string]bool{
 	"warmup":     true,
 }
 
-// benchArgs maps a candidate's resolved flags to llama-bench CLI args.
-// Returns the args and the list of flags that could not be mapped.
+// benchArgs maps a candidate's resolved flags to llama-bench CLI args, in a
+// stable order. Returns the args and the list of flags that could not be
+// mapped.
 func benchArgs(flags map[string]string, t1 Tier1) ([]string, []string) {
 	var args []string
 	var unmapped []string
@@ -57,7 +60,8 @@ func benchArgs(flags map[string]string, t1 Tier1) ([]string, []string) {
 		return v
 	}
 
-	for k, v := range flags {
+	for _, k := range sortedKeys(flags) {
+		v := flags[k]
 		switch k {
 		case "hf", "model":
 			// handled by caller
@@ -90,8 +94,6 @@ func benchArgs(flags map[string]string, t1 Tier1) ([]string, []string) {
 			default:
 				add("-fa", v)
 			}
-		case "kv-unified":
-			// server-only flag; llama-bench does not accept -kvu
 		default:
 			if benchBenign[k] {
 				continue
@@ -125,8 +127,10 @@ func benchArgs(flags map[string]string, t1 Tier1) ([]string, []string) {
 // runTier1 executes 'llama bench' for one candidate and returns per-depth
 // results. depths overrides cfg.T1.Depths (resume: measure only what is
 // missing). timeout bounds the whole bench process (a hung GPU driver
-// otherwise blocks the sweep indefinitely); 0 disables the bound.
-func runTier1(cfg *Config, cand *Candidate, llamaBin string, runDir string, depths []int, timeout time.Duration) ([]DepthResult, *benchMeta, error) {
+// otherwise blocks the sweep indefinitely); 0 disables the bound. A
+// cancelled ctx stops the bench (SIGTERM, then SIGKILL after 30s) and is
+// returned as ctx.Err().
+func runTier1(ctx context.Context, cfg *Config, cand *Candidate, llamaBin string, runDir string, depths []int, timeout time.Duration) ([]DepthResult, *benchMeta, error) {
 	resolved := cfg.resolved(cand, 0)
 	if resolved == nil {
 		return nil, nil, fmt.Errorf("candidate %s: broken inherit chain", cand.Name)
@@ -157,29 +161,28 @@ func runTier1(cfg *Config, cand *Candidate, llamaBin string, runDir string, dept
 	}
 	defer logF.Close()
 
-	var cmd *exec.Cmd
-	var ctx context.Context
-	var cancel context.CancelFunc
+	benchCtx, cancel := ctx, context.CancelFunc(func() {})
 	if timeout > 0 {
-		ctx, cancel = context.WithTimeout(context.Background(), timeout)
-		cmd = exec.CommandContext(ctx, llamaBin, args...)
-	} else {
-		cmd = exec.Command(llamaBin, args...)
+		benchCtx, cancel = context.WithTimeout(ctx, timeout)
 	}
+	defer cancel()
+	cmd := exec.CommandContext(benchCtx, llamaBin, args...)
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 30 * time.Second // then SIGKILL
+	guardOrphan(cmd)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = logF
-	logF2, _ := os.Create(logPath + ".cmd")
-	if logF2 != nil {
-		fmt.Fprintf(logF2, "$ %s %s\n", llamaBin, strings.Join(args, " "))
-		logF2.Close()
+	if cf, err := os.Create(logPath + ".cmd"); err == nil {
+		fmt.Fprintf(cf, "$ %s %s\n", llamaBin, strings.Join(args, " "))
+		cf.Close()
 	}
 	err = withAffinity(pinCPUs(resolved), cmd.Run)
-	if cancel != nil {
-		cancel()
-	}
 	if err != nil {
-		if ctx != nil && ctx.Err() == context.DeadlineExceeded {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		if errors.Is(benchCtx.Err(), context.DeadlineExceeded) {
 			return nil, nil, fmt.Errorf("llama bench timed out after %s (hung?), see %s", timeout, logPath)
 		}
 		return nil, nil, fmt.Errorf("llama bench failed (%v), see %s", err, logPath)

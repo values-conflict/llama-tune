@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -30,7 +31,7 @@ type Candidate struct {
 	NoTier1       bool
 	NoTier2       bool
 	DepthOverride []int             // optional per-candidate tier2 depths
-	FlagKeys      []string          // insertion order, for stable command lines
+	FlagKeys      []string          // insertion order, for stable `emit` output
 	Flags         map[string]string // raw key -> value
 }
 
@@ -105,7 +106,12 @@ func parseIntList(s string) ([]int, error) {
 	return out, nil
 }
 
-// known server flags that take no value (pair with --no-<name> for false)
+// boolFlags are known server flags that take no value (paired with
+// --no-<name> for false). For these any bool spelling is accepted
+// (true/on/yes/1, false/off/no/0). Every other flag is also treated as a
+// switch when its value is literally "true" or "false" (see boolArg); the
+// numeric and on/off spellings stay ordinary values there, because plenty
+// of flags legitimately take 0, 1, on or off.
 var boolFlags = map[string]bool{
 	"jinja":             true,
 	"kv-unified":        true,
@@ -249,7 +255,46 @@ func parseConfigString(raw string) (*Config, error) {
 	if len(cfg.Candidates) == 0 {
 		return nil, fmt.Errorf("config has no candidate sections")
 	}
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
 	return cfg, nil
+}
+
+// validate rejects configs that would otherwise run silently wrong: a
+// misspelled `inherit` would benchmark a candidate without its parent's
+// flags and report the numbers as if it had them.
+func (cfg *Config) validate() error {
+	byName := map[string]*Candidate{}
+	for i := range cfg.Candidates {
+		c := &cfg.Candidates[i]
+		if _, dup := byName[c.Name]; dup {
+			return fmt.Errorf("duplicate candidate section [%s]", c.Name)
+		}
+		byName[c.Name] = c
+	}
+	for i := range cfg.Candidates {
+		c := &cfg.Candidates[i]
+		seen := map[string]bool{c.Name: true}
+		for p := c; p.Inherit != ""; {
+			parent, ok := byName[p.Inherit]
+			if !ok {
+				return fmt.Errorf("candidate [%s]: inherit = %s: no such candidate", p.Name, p.Inherit)
+			}
+			if seen[parent.Name] {
+				return fmt.Errorf("candidate [%s]: inherit cycle through [%s]", c.Name, parent.Name)
+			}
+			seen[parent.Name] = true
+			p = parent
+		}
+	}
+	if cfg.T1.Repeats < 1 || cfg.T2.Repeats < 1 {
+		return fmt.Errorf("repeats must be at least 1")
+	}
+	if cfg.T1.Gen < 1 || cfg.T2.Gen < 1 || cfg.T1.PP < 1 {
+		return fmt.Errorf("gen and pp must be at least 1")
+	}
+	return nil
 }
 
 // pinCPUs reads the resolved "pin-cpus" value ("0-3,8" list; empty = all).
@@ -303,10 +348,38 @@ func atoi(key, val string) (int, error) {
 	return n, nil
 }
 
+// sortedKeys returns the keys of a flag map in a stable order, so the
+// command lines we log (and run) do not change from one run to the next.
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// boolArg reports whether flag k with value v is a switch, and if so
+// whether it is on (--k) or off (--no-k).
+func boolArg(k, v string) (on, isBool bool) {
+	if boolFlags[k] {
+		b, err := parseBool(v)
+		return b, err == nil
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "true":
+		return true, true
+	case "false":
+		return false, true
+	}
+	return false, false
+}
+
 // serverArgs turns a resolved flag map into llama-server CLI args.
 func serverArgs(flags map[string]string) []string {
 	var out []string
-	for k, v := range flags {
+	for _, k := range sortedKeys(flags) {
+		v := flags[k]
 		switch k {
 		case "hf", "model":
 			continue // model is passed by the caller
@@ -323,13 +396,8 @@ func serverArgs(flags map[string]string) []string {
 				out = append(out, "--flash-attn", v)
 			}
 		default:
-			if boolFlags[k] {
-				b, err := parseBool(v)
-				if err != nil {
-					out = append(out, "--"+k, v)
-					continue
-				}
-				if b {
+			if on, ok := boolArg(k, v); ok {
+				if on {
 					out = append(out, "--"+k)
 				} else {
 					out = append(out, "--no-"+k)

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -12,13 +14,14 @@ import (
 
 // DepthResult is one measurement at a given context depth.
 type DepthResult struct {
-	Depth    int     `json:"depth"`          // requested context depth
-	PromptN  int     `json:"prompt_n"`       // actual prompt tokens processed
-	PP       float64 `json:"pp_tps"`         // prompt processing t/s
-	TG       float64 `json:"tg_tps"`         // generation t/s
-	DraftN   int     `json:"draft_n"`        // speculative tokens drafted (0 = no spec)
-	DraftAcc int     `json:"draft_accepted"` // speculative tokens accepted
-	At       string  `json:"measured_at"`    // RFC3339; rows resumed from a prior run keep the old stamp
+	Depth    int     `json:"depth"`             // requested context depth
+	PromptN  int     `json:"prompt_n"`          // actual prompt tokens processed
+	PP       float64 `json:"pp_tps"`            // prompt processing t/s
+	TG       float64 `json:"tg_tps"`            // generation t/s
+	DraftN   int     `json:"draft_n"`           // speculative tokens drafted (0 = no spec)
+	DraftAcc int     `json:"draft_accepted"`    // speculative tokens accepted
+	Repeats  int     `json:"repeats,omitempty"` // >1: pp/tg are the mean of this many requests
+	At       string  `json:"measured_at"`       // RFC3339; rows resumed from a prior run keep the old stamp
 }
 
 func (d DepthResult) acceptRate() float64 {
@@ -35,6 +38,11 @@ type CandidateResult struct {
 	T1Skip string        `json:"tier1_skip,omitempty"`
 	T2Skip string        `json:"tier2_skip,omitempty"`
 	Errors []string      `json:"errors,omitempty"`
+	// T1Key/T2Key fingerprint the flags and workload the phase's rows were
+	// measured under; resume drops rows whose fingerprint no longer matches
+	// (runs written before this existed have none and are trusted).
+	T1Key string `json:"tier1_key,omitempty"`
+	T2Key string `json:"tier2_key,omitempty"`
 }
 
 type RunManifest struct {
@@ -62,6 +70,41 @@ func (m *RunManifest) result(name string) *CandidateResult {
 	return nil
 }
 
+// writeFileAtomic replaces path with data via a temp file in the same
+// directory plus rename, so a kill mid-write leaves the previous complete
+// file instead of a truncated one.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	fail := func(err error) error {
+		tmp.Close()
+		os.Remove(name)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(name)
+		return err
+	}
+	if err := os.Chmod(name, perm); err != nil {
+		os.Remove(name)
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		os.Remove(name)
+		return err
+	}
+	return nil
+}
+
 func writeRun(dir string, m *RunManifest) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
@@ -70,23 +113,27 @@ func writeRun(dir string, m *RunManifest) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "run.json"), data, 0644); err != nil {
+	if err := writeFileAtomic(filepath.Join(dir, "run.json"), data, 0644); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "results.tsv"), []byte(m.tsv()), 0644); err != nil {
+	if err := writeFileAtomic(filepath.Join(dir, "results.tsv"), []byte(m.tsv()), 0644); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "results.md"), []byte(m.markdown()), 0644)
+	return writeFileAtomic(filepath.Join(dir, "results.md"), []byte(m.markdown()), 0644)
 }
 
+// loadRun reads dir/run.json. A missing file is an error satisfying
+// errors.Is(err, fs.ErrNotExist); a file that exists but does not parse is
+// a different, louder error - callers must not mistake it for "no run yet".
 func loadRun(dir string) (*RunManifest, error) {
-	data, err := os.ReadFile(filepath.Join(dir, "run.json"))
+	path := filepath.Join(dir, "run.json")
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 	var m RunManifest
 	if err := json.Unmarshal(data, &m); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s is not valid run JSON: %w", path, err)
 	}
 	return &m, nil
 }
@@ -102,7 +149,6 @@ func replaceCandidate(m *RunManifest, cr *CandidateResult) {
 	m.Candidates = append(m.Candidates, *cr)
 }
 
-// missingDepths returns the wanted depths that have no measured row yet.
 // rowValid reports whether a measured row is a real result. With ignore_eos a
 // successful measurement always yields pp>0 and tg>0; a zero in either is a
 // failed depth (EOS bail, server hiccup) that must be re-measured, not kept.
@@ -110,6 +156,7 @@ func rowValid(d DepthResult) bool {
 	return d.PP > 0 && d.TG > 0
 }
 
+// missingDepths returns the wanted depths that have no valid measured row yet.
 func missingDepths(want []int, have []DepthResult) []int {
 	seen := map[int]bool{}
 	for _, d := range have {
@@ -158,14 +205,50 @@ func clearSatisfiedErrors(cr *CandidateResult, prefix string, want []int, have [
 			return
 		}
 	}
+	cr.Errors = withoutPrefix(cr.Errors, prefix+":")
+}
+
+// withoutPrefix drops the strings that start with prefix.
+func withoutPrefix(in []string, prefix string) []string {
 	var out []string
-	for _, e := range cr.Errors {
-		if strings.HasPrefix(e, prefix+":") {
-			continue
+	for _, e := range in {
+		if !strings.HasPrefix(e, prefix) {
+			out = append(out, e)
 		}
-		out = append(out, e)
 	}
-	cr.Errors = out
+	return out
+}
+
+// phaseKey fingerprints everything besides the depths that determines what
+// a phase measures: the resolved flags (sorted) and the workload settings.
+func phaseKey(phase string, flags map[string]string, workload ...any) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\n", phase)
+	for _, k := range sortedKeys(flags) {
+		fmt.Fprintf(h, "%s=%s\n", k, flags[k])
+	}
+	fmt.Fprint(h, workload...)
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// dropStale discards a phase's rows, skip marker and errors when they were
+// measured under a different fingerprint than the one now configured, and
+// returns a message per dropped phase. Without this, editing a candidate's
+// flags and resuming would silently attribute the old numbers to the new
+// flags. A phase with no recorded fingerprint (older run.json) is trusted.
+func (cr *CandidateResult) dropStale(t1Key, t2Key string) []string {
+	var msgs []string
+	if cr.T1Key != "" && cr.T1Key != t1Key {
+		cr.T1, cr.T1Skip, cr.T1Key = nil, "", ""
+		cr.Errors = withoutPrefix(cr.Errors, "tier1:")
+		msgs = append(msgs, "tier1: flags or workload changed since it was measured, re-measuring")
+	}
+	if cr.T2Key != "" && cr.T2Key != t2Key {
+		cr.T2, cr.T2Skip, cr.T2Key = nil, "", ""
+		cr.Errors = withoutPrefix(cr.Errors, "tier2:")
+		msgs = append(msgs, "tier2: flags or workload changed since it was measured, re-measuring")
+	}
+	return msgs
 }
 
 func dedupStrings(in []string) []string {

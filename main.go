@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strings"
 	"syscall"
 	"time"
@@ -20,16 +21,17 @@ func usage() {
 usage:
   llama-tune scan <model> [model...]      scan gguf files (or hf refs) for model intel
   llama-tune plan [flags]                 generate a sweep config from model + hardware
-  llama-tune run [flags]                   run the sweep from a config file
-  llama-tune report -dir <run>             re-render/summarize a run's results
+  llama-tune run [flags]                  run the sweep from a config file
+  llama-tune report -dir <run>            re-render/summarize a run's results
   llama-tune emit [flags]                 print the run's winner as a models.ini section
-  llama-tune compare <runA> <runB>         compare two run directories
+  llama-tune compare <runA> <runB>        compare two run directories
 
 run flags:
   -config      config file (required)
   -dir         output directory for results (default: run-<timestamp>)
   -llama-bin   path to the unified llama binary (default: llama)
   -only        comma-separated candidate names to run (default: all)
+  -skip        comma-separated candidate names to exclude (inverse of -only)
   -phases      comma-separated list of t1,t2 (default: both)
   -force       re-measure everything, even depths already in -dir
   -t1-timeout  wall-clock bound for each 'llama bench' process (default: 8h,
@@ -37,9 +39,20 @@ run flags:
                indefinitely. Progress markers are streamed to the tier1 log
                (-progress), so a log that stops growing is a hang.
 
+emit flags:
+  -run         run directory (required)
+  -metric      tg (default) or pp
+  -depth       depth to rank at (default: the deepest depth every candidate
+               measured; candidates without a row at an explicit -depth are
+               excluded)
+  -phase       t1 or t2 (default: t2 when present); phases are never mixed
+  -candidate   print this candidate instead of the winner
+  -section     section name (default: the model ref)
+
 re-runs into the same -dir resume: already-measured (candidate, phase,
-depth) rows are kept and only the missing ones are measured. Results are
-written after every candidate, so an interrupted run keeps what it had.
+depth) rows are kept and only the missing ones are measured; a candidate
+whose flags changed is re-measured. Results are written after every
+candidate, so an interrupted run (Ctrl-C, SIGTERM) keeps what it had.
 
 llama-tune drives the unified 'llama' binary: 'llama bench' for tier 1,
 'llama serve' for tier 2, 'llama download' to get models on disk.
@@ -173,6 +186,52 @@ func printModel(m *ggufModel) {
 		}
 	}
 	fmt.Println()
+	if m.SlidingWin > 0 {
+		fmt.Printf("             (upper bound: sliding-window layers only keep %d tokens;\n", m.SlidingWin)
+		fmt.Printf("             `plan` measures the real size with fit-params)\n")
+	}
+}
+
+// parsePhases validates -phases ("t1", "t2", "t1,t2").
+func parsePhases(s string) (doT1, doT2 bool, err error) {
+	for _, p := range strings.Split(s, ",") {
+		switch strings.TrimSpace(p) {
+		case "t1":
+			doT1 = true
+		case "t2":
+			doT2 = true
+		default:
+			return false, false, fmt.Errorf("-phases: unknown phase %q (want t1 and/or t2)", p)
+		}
+	}
+	return doT1, doT2, nil
+}
+
+func nameSet(csv string) map[string]bool {
+	if csv == "" {
+		return nil
+	}
+	set := map[string]bool{}
+	for _, n := range strings.Split(csv, ",") {
+		set[strings.TrimSpace(n)] = true
+	}
+	return set
+}
+
+// sweep is the state of one `run`: what to measure and where it goes.
+type sweep struct {
+	ctx       context.Context
+	cfg       *Config
+	manifest  *RunManifest
+	prev      *RunManifest // the run being resumed, or nil
+	meta      *benchMeta
+	dir       string
+	llamaBin  string
+	modelPath string
+	modelInfo *ggufModel
+	doT1      bool
+	doT2      bool
+	t1Timeout time.Duration
 }
 
 func cmdRun(args []string) error {
@@ -195,11 +254,9 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
-
-	doT1 := strings.Contains(*phases, "t1")
-	doT2 := strings.Contains(*phases, "t2")
-	if doT2 && !doT1 && cfg.T1.Enabled {
-		// fine: tier2-only runs are useful for spec candidates
+	doT1, doT2, err := parsePhases(*phases)
+	if err != nil {
+		return err
 	}
 
 	modelPath, err := resolveModel(*llamaBin, cfg.Model)
@@ -231,39 +288,26 @@ func cmdRun(args []string) error {
 		ModelInfo:  modelInfo,
 	}
 
-	var onlySet, skipSet map[string]bool
-	if *only != "" {
-		onlySet = map[string]bool{}
-		for _, n := range strings.Split(*only, ",") {
-			onlySet[strings.TrimSpace(n)] = true
-		}
-	}
-	if *skip != "" {
-		skipSet = map[string]bool{}
-		for _, n := range strings.Split(*skip, ",") {
-			skipSet[strings.TrimSpace(n)] = true
-		}
-	}
-
-	ctx := context.Background()
-	benchMeta := &benchMeta{}
+	// Ctrl-C / SIGTERM stop the current bench or server cleanly, keep what
+	// was measured, and end the run; they are not recorded as failures of
+	// whatever candidate happened to be in flight.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	// resume: a previous run in the same dir keeps its measured rows; only
 	// missing (candidate, phase, depth) combinations are measured again
 	var prev *RunManifest
 	if !*force {
-		if p, err := loadRun(*dir); err == nil {
+		p, err := loadRun(*dir)
+		switch {
+		case err == nil:
 			if p.Model != cfg.Model {
 				return fmt.Errorf("%s already holds results for model %s; use -force or a fresh -dir", *dir, p.Model)
 			}
 			prev = p
 			manifest.Candidates = p.Candidates
-			if manifest.Build == "" {
-				manifest.Build = p.Build
-			}
-			if manifest.GPUInfo == "" {
-				manifest.GPUInfo, manifest.Backends = p.GPUInfo, p.Backends
-			}
+			manifest.Build = p.Build
+			manifest.GPUInfo, manifest.Backends = p.GPUInfo, p.Backends
 			if manifest.ModelInfo == nil {
 				manifest.ModelInfo = p.ModelInfo
 			}
@@ -271,10 +315,25 @@ func cmdRun(args []string) error {
 				manifest.Hostname = p.Hostname
 			}
 			fmt.Printf("resuming: %d candidate(s) already in %s\n", len(p.Candidates), *dir)
+		case errors.Is(err, os.ErrNotExist):
+			// a fresh directory
+		default:
+			// never mistake a damaged run.json for "no run yet": starting
+			// over would overwrite the results it still holds
+			return fmt.Errorf("%w\n(repair or move it aside, or pass -force to start over)", err)
 		}
 	}
 
+	sw := &sweep{
+		ctx: ctx, cfg: cfg, manifest: manifest, prev: prev, meta: &benchMeta{},
+		dir: *dir, llamaBin: *llamaBin, modelPath: modelPath, modelInfo: modelInfo,
+		doT1: doT1, doT2: doT2, t1Timeout: *t1Timeout,
+	}
+	onlySet, skipSet := nameSet(*only), nameSet(*skip)
 	for i := range cfg.Candidates {
+		if ctx.Err() != nil {
+			break
+		}
 		cand := &cfg.Candidates[i]
 		if onlySet != nil && !onlySet[cand.Name] {
 			continue
@@ -283,120 +342,154 @@ func cmdRun(args []string) error {
 			fmt.Printf("== candidate %s: excluded by -skip\n", cand.Name)
 			continue
 		}
-		cr := &CandidateResult{Name: cand.Name}
-		if prev != nil {
-			if old := prev.result(cand.Name); old != nil {
-				*cr = *old
-				cr.Errors = append([]string{}, old.Errors...)
-				// migrate load failures recorded before T2Skip existed so they
-				// stop being retried: no rows plus a load error is a dead server
-				if cr.T2Skip == "" && len(cr.T2) == 0 {
-					for _, e := range cr.Errors {
-						if strings.Contains(e, "server did not become healthy") ||
-							strings.Contains(e, "server failed to load") {
-							cr.T2Skip = "server failed to load"
-							break
-						}
-					}
-				}
-			}
-		}
-		replaceCandidate(manifest, cr)
-
-		fmt.Printf("== candidate %s\n", cand.Name)
-
-		flags := cfg.resolved(cand, 0)
-		if flags == nil {
-			cr.Errors = append(cr.Errors, "broken inherit chain")
-			replaceCandidate(manifest, cr)
-			continue
-		}
-		resolveAutoSpec(flags, modelInfo != nil && modelInfo.MTP)
-
-		// fail fast on combinations llama.cpp refuses to load, so the
-		// candidate does not burn twenty minutes reaching the same wall
-		if reason := infeasible(flags); reason != "" {
-			fmt.Printf("  skipped: %s\n", reason)
-			cr.Errors = append(cr.Errors, "skipped: "+reason)
-			replaceCandidate(manifest, cr)
-			continue
-		}
-
-		if doT1 && !cand.NoTier1 && cfg.T1.Enabled {
-			if cand.hasSpec(flags) {
-				cr.T1Skip = "spec decoding not supported by llama-bench"
-				cr.T1 = nil
-			} else if missing := missingDepths(cfg.T1.Depths, cr.T1); len(missing) == 0 {
-				fmt.Printf("  tier1: %d depth(s) already measured, skipping (resume)\n", len(cfg.T1.Depths))
-			} else {
-				fmt.Printf("  tier1: running llama-bench (%d new depth(s): %s)\n", len(missing), joinInts(missing))
-				t1, meta, err := runTier1(cfg, cand, *llamaBin, *dir, missing, *t1Timeout)
-				if meta != nil && benchMeta.BuildCommit == "" {
-					*benchMeta = *meta
-				}
-				cr.T1 = mergePhase(cr.T1, t1)
-				for _, d := range t1 {
-					fmt.Printf("  [%s] tier1 depth %6d: pp %7.1f t/s, tg %7.2f t/s\n", cand.Name, d.Depth, d.PP, d.TG)
-				}
-				if err != nil {
-					cr.Errors = append(cr.Errors, "tier1: "+err.Error())
-				}
-			}
-		}
-		if doT2 && !cand.NoTier2 {
-			wl := cfg.T2
-			if len(cand.DepthOverride) > 0 {
-				wl.Depths = cand.DepthOverride
-			}
-			if cr.T2Skip != "" {
-				// a prior run recorded a load failure for this candidate; re-running
-				// reaches the same wall. -force clears this by not loading prev.
-				fmt.Printf("  tier2: skipped (prior load failure, use -force to retry)\n")
-			} else if missing := missingDepths(wl.Depths, cr.T2); len(missing) == 0 {
-				fmt.Printf("  tier2: %d depth(s) already measured, skipping (resume)\n", len(wl.Depths))
-			} else {
-				fmt.Printf("  tier2: running server (%d new depth(s): %s)\n", len(missing), joinInts(missing))
-				wl.Depths = missing
-				t2, err := runTier2(ctx, cand, flags, wl, modelPath, *llamaBin, *dir)
-				cr.T2 = mergePhase(cr.T2, t2)
-				if err != nil {
-					cr.Errors = append(cr.Errors, "tier2: "+err.Error())
-					if errors.Is(err, errLoadFailed) {
-						// deterministic for this config+box: remember it so resume
-						// does not burn minutes re-reaching the same load failure
-						cr.T2Skip = "server failed to load"
-					}
-				}
-			}
-			if manifest.Build == "" {
-				manifest.Build = extractBuild(serverLogPath(*dir, cand.Name))
-			}
-		}
-		clearSatisfiedErrors(cr, "tier1", cfg.T1.Depths, cr.T1)
-		clearSatisfiedErrors(cr, "tier2", cfg.T2.Depths, cr.T2)
-		cr.Errors = dedupStrings(cr.Errors)
-		replaceCandidate(manifest, cr)
-		// incremental: an interrupted run keeps everything measured so far
-		if err := writeRun(*dir, manifest); err != nil {
+		if err := sw.candidate(cand); err != nil {
 			return err
 		}
 	}
 
-	if benchMeta.BuildCommit != "" {
-		manifest.Build = fmt.Sprintf("%s (%s)", benchMeta.BuildNumber, benchMeta.BuildCommit)
+	if sw.meta.BuildCommit != "" {
+		manifest.Build = fmt.Sprintf("%s (%s)", sw.meta.BuildNumber, sw.meta.BuildCommit)
 	}
-	if benchMeta.GPUInfo != "" {
-		manifest.GPUInfo = benchMeta.GPUInfo
-		manifest.Backends = benchMeta.Backends
+	if sw.meta.GPUInfo != "" {
+		manifest.GPUInfo = sw.meta.GPUInfo
+		manifest.Backends = sw.meta.Backends
 	}
-
 	if err := writeRun(*dir, manifest); err != nil {
 		return err
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("interrupted: %s holds everything measured so far; re-run with the same -dir to resume", *dir)
 	}
 	fmt.Printf("\nresults written to %s (run.json, results.tsv, results.md)\n\n", *dir)
 	fmt.Println()
 	fmt.Println(manifest.markdown())
 	return nil
+}
+
+// candidate measures what is missing for one candidate and saves the run.
+// It returns early (after saving) when the run is interrupted.
+func (s *sweep) candidate(cand *Candidate) error {
+	cfg := s.cfg
+	cr := &CandidateResult{Name: cand.Name}
+	if s.prev != nil {
+		if old := s.prev.result(cand.Name); old != nil {
+			*cr = *old
+			cr.Errors = append([]string{}, old.Errors...)
+			// migrate load failures recorded before T2Skip existed so they
+			// stop being retried: no rows plus a load error is a dead server
+			if cr.T2Skip == "" && len(cr.T2) == 0 {
+				for _, e := range cr.Errors {
+					if strings.Contains(e, "server did not become healthy") ||
+						strings.Contains(e, "server failed to load") {
+						cr.T2Skip = "server failed to load"
+						break
+					}
+				}
+			}
+		}
+	}
+	// an infeasibility note is re-derived below from the current flags
+	cr.Errors = withoutPrefix(cr.Errors, "skipped:")
+	replaceCandidate(s.manifest, cr)
+
+	fmt.Printf("== candidate %s\n", cand.Name)
+
+	flags := cfg.resolved(cand, 0)
+	if flags == nil {
+		cr.Errors = append(cr.Errors, "broken inherit chain")
+		return s.save(cr)
+	}
+	resolveAutoSpec(flags, s.modelInfo != nil && s.modelInfo.MTP)
+
+	// fail fast on combinations llama.cpp refuses to load, so the
+	// candidate does not burn twenty minutes reaching the same wall
+	if reason := infeasible(flags); reason != "" {
+		fmt.Printf("  skipped: %s\n", reason)
+		cr.Errors = append(cr.Errors, "skipped: "+reason)
+		return s.save(cr)
+	}
+
+	// rows measured under other flags must not be kept under these
+	t1Key := phaseKey("t1", flags, cfg.T1.PP, cfg.T1.Gen, cfg.T1.Repeats)
+	t2Key := phaseKey("t2", flags, cfg.T2.Gen, cfg.T2.Repeats, cfg.T2.Warmup)
+	for _, msg := range cr.dropStale(t1Key, t2Key) {
+		fmt.Printf("  %s\n", msg)
+	}
+
+	if s.doT1 && !cand.NoTier1 && cfg.T1.Enabled {
+		if cand.hasSpec(flags) {
+			cr.T1Skip = "spec decoding not supported by llama-bench"
+			cr.T1 = nil
+		} else if missing := missingDepths(cfg.T1.Depths, cr.T1); len(missing) == 0 {
+			fmt.Printf("  tier1: %d depth(s) already measured, skipping (resume)\n", len(cfg.T1.Depths))
+		} else {
+			fmt.Printf("  tier1: running llama-bench (%d new depth(s): %s)\n", len(missing), joinInts(missing))
+			t1, meta, err := runTier1(s.ctx, cfg, cand, s.llamaBin, s.dir, missing, s.t1Timeout)
+			if meta != nil && s.meta.BuildCommit == "" {
+				*s.meta = *meta
+			}
+			cr.T1 = mergePhase(cr.T1, t1)
+			for _, d := range t1 {
+				fmt.Printf("  [%s] tier1 depth %6d: pp %7.1f t/s, tg %7.2f t/s\n", cand.Name, d.Depth, d.PP, d.TG)
+			}
+			if err != nil && s.ctx.Err() == nil {
+				cr.Errors = append(cr.Errors, "tier1: "+err.Error())
+			}
+		}
+		if len(cr.T1) > 0 {
+			cr.T1Key = t1Key
+		}
+	}
+	if s.ctx.Err() != nil {
+		return s.save(cr)
+	}
+
+	wl := cfg.T2
+	if len(cand.DepthOverride) > 0 {
+		wl.Depths = cand.DepthOverride
+	}
+	t2Want := wl.Depths
+	if s.doT2 && !cand.NoTier2 {
+		if cr.T2Skip != "" {
+			// a prior run recorded a load failure for this candidate under
+			// these flags; re-running reaches the same wall. -force (which
+			// does not load the prior run) or changing the flags retries.
+			fmt.Printf("  tier2: skipped (prior load failure, use -force to retry)\n")
+		} else if missing := missingDepths(t2Want, cr.T2); len(missing) == 0 {
+			fmt.Printf("  tier2: %d depth(s) already measured, skipping (resume)\n", len(t2Want))
+		} else {
+			fmt.Printf("  tier2: running server (%d new depth(s): %s)\n", len(missing), joinInts(missing))
+			wl.Depths = missing
+			t2, err := runTier2(s.ctx, cand, flags, wl, s.modelPath, s.llamaBin, s.dir)
+			cr.T2 = mergePhase(cr.T2, t2)
+			if err != nil && s.ctx.Err() == nil {
+				cr.Errors = append(cr.Errors, "tier2: "+err.Error())
+				if errors.Is(err, errLoadFailed) {
+					// deterministic for this config+box: remember it so resume
+					// does not burn minutes re-reaching the same load failure
+					cr.T2Skip = "server failed to load"
+				}
+			}
+		}
+		if len(cr.T2) > 0 || cr.T2Skip != "" {
+			cr.T2Key = t2Key
+		}
+		if s.manifest.Build == "" {
+			s.manifest.Build = extractBuild(serverLogPath(s.dir, cand.Name))
+		}
+	}
+	if s.ctx.Err() == nil {
+		clearSatisfiedErrors(cr, "tier1", cfg.T1.Depths, cr.T1)
+		clearSatisfiedErrors(cr, "tier2", t2Want, cr.T2)
+	}
+	// incremental: an interrupted run keeps everything measured so far
+	return s.save(cr)
+}
+
+func (s *sweep) save(cr *CandidateResult) error {
+	cr.Errors = dedupStrings(cr.Errors)
+	replaceCandidate(s.manifest, cr)
+	return writeRun(s.dir, s.manifest)
 }
 
 // infeasible returns a reason when the flag set is one llama.cpp refuses
@@ -433,8 +526,4 @@ func resolveAutoSpec(flags map[string]string, mtp bool) {
 		flags["spec-ngram-mod-n-max"] = "64"
 		flags["spec-ngram-mod-n-match"] = "24"
 	}
-}
-
-func serverLogPath(dir, cand string) string {
-	return dir + "/server-" + cand + ".log"
 }

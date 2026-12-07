@@ -24,9 +24,9 @@ type ggufModel struct {
 	NKVHeads   int64 // attention_kv_head_count (0 = MHA)
 	HeadDimK   int64 // attention_key_length, 0 if absent
 	HeadDimV   int64 // attention_value_length, 0 if absent
-	SlidingWin int64 // attention_sliding_window, -1 if absent
-	NExperts   int64 // ffn_expert_count, 0 if dense
-	NExpertSel int64 // ffn_expert_weights, experts active per token
+	SlidingWin int64 // attention_sliding_window, 0 if absent
+	NExperts   int64 // expert_count, 0 if dense
+	NExpertSel int64 // expert_used_count, experts active per token
 	NKVLayers  int64 // blocks that materialize a kv cache (0 = unknown)
 	FileType   string
 	NTensors   int64
@@ -41,14 +41,28 @@ type ggufModel struct {
 // a per-token kv cache.
 var kvBlockRe = regexp.MustCompile(`^blk\.(\d+)\.(?:attn_k|attn_kv|attn_v)\.`)
 
+const (
+	ggufMaxArrayDepth = 8  // nested array types; real files use 1
+	ggufMaxDims       = 16 // ggml itself stops at 4
+)
+
 // scanGGUF reads only the GGUF metadata section (kv pairs + tensor info),
 // never the (multi-GB) tensor data that follows.
+//
+// The file is untrusted input (it may be a download): every length read
+// from it is checked against the file size before anything is allocated,
+// so a corrupt or hostile header is an error, not an OOM or a panic.
 func scanGGUF(path string) (*ggufModel, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	fileSize := uint64(st.Size())
 
 	r := bufio.NewReaderSize(f, 1<<20)
 	m := &ggufModel{Path: path}
@@ -79,14 +93,17 @@ func scanGGUF(path string) (*ggufModel, error) {
 		if err != nil {
 			return "", err
 		}
+		if n > fileSize {
+			return "", fmt.Errorf("corrupt gguf: string of %d bytes in a %d byte file", n, fileSize)
+		}
 		buf := make([]byte, n)
 		if _, err := io.ReadFull(r, buf); err != nil {
 			return "", err
 		}
 		return strings.TrimSuffix(string(buf), "\x00"), nil
 	}
-	var readValue func(uint32) (any, error)
-	readValue = func(typ uint32) (any, error) {
+	var readValue func(typ uint32, depth int) (any, error)
+	readValue = func(typ uint32, depth int) (any, error) {
 		switch typ {
 		case 0:
 			b, err := r.ReadByte()
@@ -115,6 +132,9 @@ func scanGGUF(path string) (*ggufModel, error) {
 		case 8:
 			return readString()
 		case 9:
+			if depth >= ggufMaxArrayDepth {
+				return nil, fmt.Errorf("corrupt gguf: arrays nested deeper than %d", ggufMaxArrayDepth)
+			}
 			elem, err := u32()
 			if err != nil {
 				return nil, err
@@ -123,9 +143,13 @@ func scanGGUF(path string) (*ggufModel, error) {
 			if err != nil {
 				return nil, err
 			}
+			// every element takes at least one byte on disk
+			if count > fileSize {
+				return nil, fmt.Errorf("corrupt gguf: array of %d elements in a %d byte file", count, fileSize)
+			}
 			arr := make([]any, count)
 			for i := range arr {
-				arr[i], err = readValue(elem)
+				arr[i], err = readValue(elem, depth+1)
 				if err != nil {
 					return nil, err
 				}
@@ -136,7 +160,7 @@ func scanGGUF(path string) (*ggufModel, error) {
 			return int64(v), err
 		case 11:
 			v, err := u64()
-			return int64(int64(v)), err
+			return int64(v), err
 		case 12:
 			v, err := u64()
 			return math.Float64frombits(v), err
@@ -186,6 +210,11 @@ func scanGGUF(path string) (*ggufModel, error) {
 		return nil, err
 	}
 
+	// The arch-prefixed keys ("<arch>.block_count", ...) can only be
+	// interpreted once general.architecture is known, and the format does
+	// not promise it comes first - so collect, then look up. The tokenizer
+	// tables are the only big values and are of no interest here.
+	kvs := map[string]any{}
 	for i := uint64(0); i < nKV; i++ {
 		key, err := readString()
 		if err != nil {
@@ -195,47 +224,36 @@ func scanGGUF(path string) (*ggufModel, error) {
 		if err != nil {
 			return nil, err
 		}
-		val, err := readValue(typ)
+		val, err := readValue(typ, 0)
 		if err != nil {
 			return nil, fmt.Errorf("read kv value for %q: %w", key, err)
 		}
-		switch key {
-		case "general.architecture":
-			if s, ok := val.(string); ok {
-				m.Arch = s
-			}
-		case m.Arch + ".block_count":
-			m.BlockCount = asScalar(val)
-		case m.Arch + ".embedding_length":
-			m.NEmbd = asScalar(val)
-		case m.Arch + ".context_length":
-			m.NContext = asScalar(val)
-		case m.Arch + ".attention.head_count":
-			m.NHeads = asScalar(val)
-		case m.Arch + ".attention.head_count_kv":
-			m.NKVHeads = asScalar(val)
-		case m.Arch + ".attention.key_length":
-			m.HeadDimK = asScalar(val)
-		case m.Arch + ".attention.value_length":
-			m.HeadDimV = asScalar(val)
-		case m.Arch + ".attention.sliding_window":
-			w := asScalar(val)
-			if w > 0 {
-				m.SlidingWin = w
-			}
-		case m.Arch + ".expert_count":
-			m.NExperts = asScalar(val)
-		case m.Arch + ".expert_used_count":
-			m.NExpertSel = asScalar(val)
-		case "general.file_type":
-			if v, ok := val.(int64); ok {
-				m.FileType = ggmlTypeName(v)
-			}
-		default:
-			// arch-prefixed, matched by suffix so key ordering does not matter
-			if strings.HasSuffix(key, ".nextn_predict_layers") {
-				m.NextNLayer = asScalar(val)
-			}
+		if !strings.HasPrefix(key, "tokenizer.") {
+			kvs[key] = val
+		}
+	}
+	if s, ok := kvs["general.architecture"].(string); ok {
+		m.Arch = s
+	}
+	scalar := func(suffix string) int64 { return asScalar(kvs[m.Arch+suffix]) }
+	m.BlockCount = scalar(".block_count")
+	m.NEmbd = scalar(".embedding_length")
+	m.NContext = scalar(".context_length")
+	m.NHeads = scalar(".attention.head_count")
+	m.NKVHeads = scalar(".attention.head_count_kv")
+	m.HeadDimK = scalar(".attention.key_length")
+	m.HeadDimV = scalar(".attention.value_length")
+	if w := scalar(".attention.sliding_window"); w > 0 {
+		m.SlidingWin = w
+	}
+	m.NExperts = scalar(".expert_count")
+	m.NExpertSel = scalar(".expert_used_count")
+	if v, ok := kvs["general.file_type"].(int64); ok {
+		m.FileType = ggmlTypeName(v)
+	}
+	for key, val := range kvs {
+		if strings.HasSuffix(key, ".nextn_predict_layers") {
+			m.NextNLayer = asScalar(val)
 		}
 	}
 
@@ -249,6 +267,9 @@ func scanGGUF(path string) (*ggufModel, error) {
 		ndim, err := u32()
 		if err != nil {
 			return nil, err
+		}
+		if ndim > ggufMaxDims {
+			return nil, fmt.Errorf("corrupt gguf: tensor %q has %d dimensions", name, ndim)
 		}
 		for j := uint32(0); j < ndim; j++ {
 			if _, err := u64(); err != nil {
@@ -264,8 +285,8 @@ func scanGGUF(path string) (*ggufModel, error) {
 		if strings.Contains(name, ".nextn.") {
 			m.HasNextN = true
 		}
-		if m := kvBlockRe.FindStringSubmatch(name); m != nil {
-			if b, err := strconv.ParseUint(m[1], 10, 64); err == nil {
+		if sub := kvBlockRe.FindStringSubmatch(name); sub != nil {
+			if b, err := strconv.ParseUint(sub[1], 10, 64); err == nil {
 				kvBlocks[b] = true
 			}
 		}
@@ -334,6 +355,11 @@ func (m *ggufModel) headDimV() int64 {
 
 // kvBytesPerToken returns the KV cache size in bytes for one token at the
 // given cache types ("f16", "q8_0", "q4_0"), K and V combined, all layers.
+//
+// This is an upper bound for sliding-window models: it charges every kv
+// layer for the full context, while their windowed layers only keep
+// SlidingWin tokens. `plan` is not affected (it takes sizes from fit-params
+// probes); `scan` says so when it prints the estimate.
 func (m *ggufModel) kvBytesPerToken(ck, cv string) (float64, error) {
 	if m.kvHeads() <= 0 || m.NHeads <= 0 || m.NEmbd <= 0 {
 		return 0, fmt.Errorf("model has no attention metadata to estimate KV size")
@@ -351,7 +377,6 @@ func (m *ggufModel) kvBytesPerToken(ck, cv string) (float64, error) {
 		(float64(m.headDimK())*bK + float64(m.headDimV())*bV), nil
 }
 
-// bytes per element including block scale overhead (q4_0: 17 bytes per 32 elements)
 // kvBytesPerElem returns KV-cache bytes per element (K or V) for a cache
 // type, derived from the ggml quant block layout (weights + block scale,
 // divided by elements per block). Must be float - integer division would
@@ -370,10 +395,9 @@ func kvBytesPerElem(t string) (float64, error) {
 		return 22.0 / 32, nil
 	case "q4_1": // dm fp16 (4B) + qs[16] (16B) per 32
 		return 20.0 / 32, nil
-	case "q4_0": // d fp16 (2B) + qs[16] (16B) per 32
+	case "q4_0", "iq4_nl": // d fp16 (2B) + qs[16] (16B) per 32: iq4_nl has the
+		// same block layout (4.5 bits per weight), only a nonlinear codebook
 		return 18.0 / 32, nil
-	case "iq4_nl": // 4.25 bits per weight
-		return 17.0 / 32, nil
 	default:
 		return 0, fmt.Errorf("unsupported cache type %q", t)
 	}

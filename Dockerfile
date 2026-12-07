@@ -73,6 +73,8 @@ RUN set -eux; \
 FROM golang AS go
 
 ENV GOCACHE /go/cache
+# a fully static binary, as the README promises (no libc dependency at all)
+ENV CGO_ENABLED 0
 
 WORKDIR /app
 COPY go.* .

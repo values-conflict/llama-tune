@@ -341,7 +341,8 @@ func cmdPlan(args []string) error {
 
 	// kv classification shared by primary selection and variant dedup.
 	// Class = floor(bits per element): q4_0 and iq4_nl are both the 4-bit
-	// class even though iq4_nl is a few percent smaller.
+	// class (they share a block layout, so the same size; only the
+	// codebook differs).
 	if m.BlockCount <= 0 || m.kvHeads() <= 0 || m.NHeads <= 0 || m.NEmbd <= 0 {
 		return fmt.Errorf("model has no usable attention metadata (arch %q: blocks %d, heads %d, kv heads %d, embd %d); cannot size the kv cache",
 			m.Arch, m.BlockCount, m.NHeads, m.NKVHeads, m.NEmbd)
@@ -392,6 +393,18 @@ func cmdPlan(args []string) error {
 			}
 		}
 	}
+	if primaryKV == "" {
+		// every probe failed: there is nothing to base a config on, and
+		// emitting "cache-type-k = " would only fail later in `run`
+		var first error
+		for _, p := range probes {
+			if p.Err != nil {
+				first = p.Err
+				break
+			}
+		}
+		return fmt.Errorf("no kv cache type could be fit-probed on this machine: %v", first)
+	}
 	if primaryFitted == 0 {
 		primaryFitted = target
 	}
@@ -399,7 +412,7 @@ func cmdPlan(args []string) error {
 	if ctxSize <= 0 {
 		ctxSize = target
 	}
-	if probes[0].Err == nil && mm.probes[primaryKV].Fitted < target {
+	if mm.probes[primaryKV].Fitted < target {
 		fmt.Fprintf(os.Stderr, "note: %d does not fully fit with %s kv; using ctx %d\n", target, primaryKV, ctxSize)
 	}
 
@@ -565,7 +578,7 @@ func cmdPlan(args []string) error {
 		}
 		usedClass[cls] = true
 		c("# kv cache variant: %s (fits ctx %d, headroom %d MiB)", p.KV, ctxSize, head)
-		c("[kv-" + p.KV + "]")
+		c("[kv-%s]", p.KV)
 		c("inherit = baseline-nospec")
 		c("cache-type-k = %s", p.KV)
 		c("cache-type-v = %s", p.KV)
@@ -574,15 +587,10 @@ func cmdPlan(args []string) error {
 		c("")
 	}
 
-	// thread counts from the container's actual CPU view
-	threadSet := []int{res.PhysicalCPUs}
-	if res.EffectiveCPUs != res.PhysicalCPUs {
-		threadSet = append(threadSet, res.EffectiveCPUs)
-	}
-	for _, t := range threadSet {
-		if t == res.PhysicalCPUs {
-			continue
-		}
+	// thread counts from the container's actual CPU view: the baseline runs
+	// one thread per physical core, so the other axis is every logical
+	// cpu the container may use (SMT siblings, within any cpu quota)
+	if t := res.EffectiveCPUs; t != res.PhysicalCPUs {
 		c("[threads-%d]", t)
 		c("inherit = baseline-nospec")
 		c("threads = %d", t)
@@ -613,7 +621,7 @@ func cmdPlan(args []string) error {
 	// prompt processing: ubatch ladder, cheap enough to run in tier1 only
 	for _, ub := range []int{512, 2048} {
 		c("# prompt processing only: llama-bench pp tests, no server needed")
-		c("[ubatch-" + strconv.Itoa(ub) + "]")
+		c("[ubatch-%d]", ub)
 		c("inherit = baseline-nospec")
 		c("ubatch-size = %d", ub)
 		c("spec-type = none")
@@ -636,7 +644,7 @@ func cmdPlan(args []string) error {
 			if n > specCap {
 				continue
 			}
-			c("[spec" + strconv.Itoa(n) + "]")
+			c("[spec%d]", n)
 			c("inherit = baseline")
 			c("spec-draft-n-max = %d", n)
 			c("tier1 = no")
