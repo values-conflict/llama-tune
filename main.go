@@ -38,6 +38,27 @@ run flags:
                0 = no bound); a hung GPU driver otherwise blocks the sweep
                indefinitely. Progress markers are streamed to the tier1 log
                (-progress), so a log that stops growing is a hang.
+  -t1-stall    kill a 'llama bench' whose log has not grown for this long
+               (default: auto = 30m plus the deepest depth prefilled at
+               15 t/s; off = disabled). Catches a hung or memory-thrashing
+               bench hours before -t1-timeout would.
+  -gpu-warm    before each server start or 'llama bench' is measured, load
+               the GPU until its power draw settles out of the firmware's
+               boost allowance (2-4 minutes at 45 W, then 28 W on the
+               HX 370), so every candidate is measured in the same
+               sustained state; the boost earns itself back while the GPU
+               idles, so this runs for every candidate, not once (default:
+               auto = on where amdgpu reports power, capped at 8m; off;
+               or a cap such as 12m)
+  -screen      tier-2 screening: measure every candidate only up to this
+               depth, then take only the candidates predicted (from a line
+               fitted through their shallow rows) to lead at the deepest
+               configured depth further. Prefill at the deepest depths is
+               almost all of a sweep's time. (default: 0 = off)
+  -promote     with -screen: at most this many candidates go deeper (the
+               config's first candidate always does too) (default: 3)
+  -promote-margin  with -screen: candidates predicted within this fraction
+               of the best go deeper (default: 0.10)
 
 emit flags:
   -run         run directory (required)
@@ -222,8 +243,7 @@ func nameSet(csv string) map[string]bool {
 type sweep struct {
 	ctx       context.Context
 	cfg       *Config
-	manifest  *RunManifest
-	prev      *RunManifest // the run being resumed, or nil
+	manifest  *RunManifest // starts as the run being resumed (if any); every result lives here
 	meta      *benchMeta
 	dir       string
 	llamaBin  string
@@ -232,6 +252,12 @@ type sweep struct {
 	doT1      bool
 	doT2      bool
 	t1Timeout time.Duration
+	t1Stall   time.Duration // 0 = no stall watchdog
+	warm      *gpuWarm      // nil = no GPU warm-up before measuring
+
+	screen  int     // tier-2 depth up to which every candidate is measured; 0 = no screening
+	promote int     // at most this many candidates are taken beyond it
+	margin  float64 // ... those predicted within this fraction of the best
 }
 
 func cmdRun(args []string) error {
@@ -242,6 +268,11 @@ func cmdRun(args []string) error {
 	only := fs.String("only", "", "comma-separated candidate names (default: all)")
 	skip := fs.String("skip", "", "comma-separated candidate names to exclude (inverse of -only)")
 	t1Timeout := fs.Duration("t1-timeout", 8*time.Hour, "wall-clock bound for each llama bench process (0 = no bound)")
+	t1Stall := fs.String("t1-stall", "auto", "kill a llama bench whose log stops growing for this long: auto, off, or a duration")
+	gpuWarmFlag := fs.String("gpu-warm", "auto", "before measuring, load the GPU until its power settles out of the firmware boost (amdgpu): auto, off, or a cap such as 8m")
+	screen := fs.Int("screen", 0, "tier-2 screening: measure every candidate only up to this depth, then take just the candidates predicted to lead at the deepest depth further (0 = off)")
+	promote := fs.Int("promote", 3, "with -screen: take at most this many candidates beyond the screen depth (the config's first candidate is always taken too)")
+	promoteMargin := fs.Float64("promote-margin", 0.10, "with -screen: promote candidates predicted within this fraction of the best at the deepest depth")
 	phases := fs.String("phases", "t1,t2", "phases to run: t1 (llama-bench), t2 (live server)")
 	force := fs.Bool("force", false, "re-measure everything, even depths already in -dir; also retries candidates skipped after a load failure")
 	if err := fs.Parse(args); err != nil {
@@ -257,6 +288,17 @@ func cmdRun(args []string) error {
 	doT1, doT2, err := parsePhases(*phases)
 	if err != nil {
 		return err
+	}
+	stall, err := parseStall(*t1Stall, cfg.T1.Depths)
+	if err != nil {
+		return err
+	}
+	warmMax, err := parseWarm(*gpuWarmFlag)
+	if err != nil {
+		return err
+	}
+	if *screen < 0 || *promote < 1 || *promoteMargin < 0 || *promoteMargin >= 1 {
+		return fmt.Errorf("-screen must be >= 0, -promote >= 1, and -promote-margin in [0, 1)")
 	}
 
 	modelPath, err := resolveModel(*llamaBin, cfg.Model)
@@ -296,7 +338,6 @@ func cmdRun(args []string) error {
 
 	// resume: a previous run in the same dir keeps its measured rows; only
 	// missing (candidate, phase, depth) combinations are measured again
-	var prev *RunManifest
 	if !*force {
 		p, err := loadRun(*dir)
 		switch {
@@ -304,7 +345,6 @@ func cmdRun(args []string) error {
 			if p.Model != cfg.Model {
 				return fmt.Errorf("%s already holds results for model %s; use -force or a fresh -dir", *dir, p.Model)
 			}
-			prev = p
 			manifest.Candidates = p.Candidates
 			manifest.Build = p.Build
 			manifest.GPUInfo, manifest.Backends = p.GPUInfo, p.Backends
@@ -325,11 +365,26 @@ func cmdRun(args []string) error {
 	}
 
 	sw := &sweep{
-		ctx: ctx, cfg: cfg, manifest: manifest, prev: prev, meta: &benchMeta{},
+		ctx: ctx, cfg: cfg, manifest: manifest, meta: &benchMeta{},
 		dir: *dir, llamaBin: *llamaBin, modelPath: modelPath, modelInfo: modelInfo,
-		doT1: doT1, doT2: doT2, t1Timeout: *t1Timeout,
+		doT1: doT1, doT2: doT2, t1Timeout: *t1Timeout, t1Stall: stall,
+		warm:   &gpuWarm{Max: warmMax},
+		screen: *screen, promote: *promote, margin: *promoteMargin,
 	}
 	onlySet, skipSet := nameSet(*only), nameSet(*skip)
+	if sw.screen > 0 && doT2 {
+		var wanted []*Candidate
+		for i := range cfg.Candidates {
+			c := &cfg.Candidates[i]
+			if (onlySet == nil || onlySet[c.Name]) && !(skipSet != nil && skipSet[c.Name]) {
+				wanted = append(wanted, c)
+			}
+		}
+		if w := screenWarning(cfg, wanted, sw.screen); w != "" {
+			fmt.Println(w)
+		}
+	}
+	var selected []*Candidate
 	for i := range cfg.Candidates {
 		if ctx.Err() != nil {
 			break
@@ -342,7 +397,13 @@ func cmdRun(args []string) error {
 			fmt.Printf("== candidate %s: excluded by -skip\n", cand.Name)
 			continue
 		}
-		if err := sw.candidate(cand); err != nil {
+		selected = append(selected, cand)
+		if err := sw.candidate(cand, sw.screen, true); err != nil {
+			return err
+		}
+	}
+	if sw.screen > 0 && doT2 && ctx.Err() == nil {
+		if err := sw.deepen(selected); err != nil {
 			return err
 		}
 	}
@@ -361,29 +422,35 @@ func cmdRun(args []string) error {
 		return fmt.Errorf("interrupted: %s holds everything measured so far; re-run with the same -dir to resume", *dir)
 	}
 	fmt.Printf("\nresults written to %s (run.json, results.tsv, results.md)\n\n", *dir)
+	if w := clockWarning(manifest); w != "" {
+		fmt.Println(w)
+		fmt.Println()
+	}
 	fmt.Println()
 	fmt.Println(manifest.markdown())
 	return nil
 }
 
 // candidate measures what is missing for one candidate and saves the run.
+// t2Max, when > 0, leaves tier-2 depths beyond it for later (screening);
+// withT1 = false skips tier 1 (the deepening pass: it ran in the first).
 // It returns early (after saving) when the run is interrupted.
-func (s *sweep) candidate(cand *Candidate) error {
+func (s *sweep) candidate(cand *Candidate, t2Max int, withT1 bool) error {
 	cfg := s.cfg
 	cr := &CandidateResult{Name: cand.Name}
-	if s.prev != nil {
-		if old := s.prev.result(cand.Name); old != nil {
-			*cr = *old
-			cr.Errors = append([]string{}, old.Errors...)
-			// migrate load failures recorded before T2Skip existed so they
-			// stop being retried: no rows plus a load error is a dead server
-			if cr.T2Skip == "" && len(cr.T2) == 0 {
-				for _, e := range cr.Errors {
-					if strings.Contains(e, "server did not become healthy") ||
-						strings.Contains(e, "server failed to load") {
-						cr.T2Skip = "server failed to load"
-						break
-					}
+	// what is already known about this candidate: the resumed run's rows, or
+	// the first pass's when this is the deepening pass
+	if old := s.manifest.result(cand.Name); old != nil {
+		*cr = *old
+		cr.Errors = append([]string{}, old.Errors...)
+		// migrate load failures recorded before T2Skip existed so they
+		// stop being retried: no rows plus a load error is a dead server
+		if cr.T2Skip == "" && len(cr.T2) == 0 {
+			for _, e := range cr.Errors {
+				if strings.Contains(e, "server did not become healthy") ||
+					strings.Contains(e, "server failed to load") {
+					cr.T2Skip = "server failed to load"
+					break
 				}
 			}
 		}
@@ -416,7 +483,7 @@ func (s *sweep) candidate(cand *Candidate) error {
 		fmt.Printf("  %s\n", msg)
 	}
 
-	if s.doT1 && !cand.NoTier1 && cfg.T1.Enabled {
+	if withT1 && s.doT1 && !cand.NoTier1 && cfg.T1.Enabled {
 		if cand.hasSpec(flags) {
 			cr.T1Skip = "spec decoding not supported by llama-bench"
 			cr.T1 = nil
@@ -424,7 +491,7 @@ func (s *sweep) candidate(cand *Candidate) error {
 			fmt.Printf("  tier1: %d depth(s) already measured, skipping (resume)\n", len(cfg.T1.Depths))
 		} else {
 			fmt.Printf("  tier1: running llama-bench (%d new depth(s): %s)\n", len(missing), joinInts(missing))
-			t1, meta, err := runTier1(s.ctx, cfg, cand, s.llamaBin, s.dir, missing, s.t1Timeout)
+			t1, meta, err := runTier1(s.ctx, cfg, cand, s.llamaBin, s.dir, missing, s.t1Timeout, s.t1Stall, s.warm)
 			if meta != nil && s.meta.BuildCommit == "" {
 				*s.meta = *meta
 			}
@@ -445,9 +512,7 @@ func (s *sweep) candidate(cand *Candidate) error {
 	}
 
 	wl := cfg.T2
-	if len(cand.DepthOverride) > 0 {
-		wl.Depths = cand.DepthOverride
-	}
+	wl.Depths = depthsUpTo(effectiveT2Depths(cfg, cand), t2Max)
 	t2Want := wl.Depths
 	if s.doT2 && !cand.NoTier2 {
 		if cr.T2Skip != "" {
@@ -460,7 +525,7 @@ func (s *sweep) candidate(cand *Candidate) error {
 		} else {
 			fmt.Printf("  tier2: running server (%d new depth(s): %s)\n", len(missing), joinInts(missing))
 			wl.Depths = missing
-			t2, err := runTier2(s.ctx, cand, flags, wl, s.modelPath, s.llamaBin, s.dir)
+			t2, err := runTier2(s.ctx, cand, flags, wl, s.modelPath, s.llamaBin, s.dir, s.warm)
 			cr.T2 = mergePhase(cr.T2, t2)
 			if err != nil && s.ctx.Err() == nil {
 				cr.Errors = append(cr.Errors, "tier2: "+err.Error())
@@ -484,6 +549,69 @@ func (s *sweep) candidate(cand *Candidate) error {
 	}
 	// incremental: an interrupted run keeps everything measured so far
 	return s.save(cr)
+}
+
+// deepen is the second half of screening: every candidate has been measured
+// up to the screen depth, so rank them by predicted tg at the deepest
+// configured depth, say who goes further and who stays shallow (and why,
+// in the results), and measure the rest of the depths for the promoted only.
+func (s *sweep) deepen(cands []*Candidate) error {
+	r := promoteSet(s.manifest, s.cfg, cands, s.screen, s.promote, s.margin)
+	if len(r.Predicted) == 0 && len(r.Always) == 0 {
+		return nil
+	}
+	promoted := map[string]bool{}
+	for _, n := range r.Promoted {
+		promoted[n] = true
+	}
+	fmt.Printf("\n== screening at depth %d: predicted tg at depth %d\n", s.screen, r.Target)
+	for _, c := range cands {
+		v, ok := r.Predicted[c.Name]
+		if !ok {
+			if why, always := r.Always[c.Name]; always {
+				fmt.Printf("  %-24s %7s        goes deeper (%s)\n", c.Name, "-", why)
+			}
+			continue
+		}
+		verdict := "stays shallow"
+		if promoted[c.Name] {
+			verdict = "goes deeper"
+		}
+		fmt.Printf("  %-24s %7.2f t/s (%s)  %s\n", c.Name, v, r.How[c.Name], verdict)
+		if l := r.LeftOut[c.Name]; len(l) > 0 {
+			fmt.Printf("  %-24s   left out of its fit: depth %s, measured at a shader clock far from the other candidates' (see the clock notes)\n", "", joinInts(l))
+		}
+	}
+	// the notes explain the empty deep cells in results.md; saved before the
+	// long part so an interruption keeps them
+	for _, c := range cands {
+		if cr := s.manifest.result(c.Name); cr != nil {
+			cr.ScreenNote = r.Notes[c.Name]
+		}
+	}
+	if err := writeRun(s.dir, s.manifest); err != nil {
+		return err
+	}
+	for _, c := range cands {
+		if !promoted[c.Name] {
+			continue
+		}
+		if s.ctx.Err() != nil {
+			break
+		}
+		if err := s.candidate(c, 0, false); err != nil {
+			return err
+		}
+	}
+	if s.ctx.Err() == nil {
+		if lines := checkScreening(s.manifest, r, s.screen); len(lines) > 0 {
+			fmt.Printf("\n== screening check at depth %d: predicted vs measured tg\n", r.Target)
+			for _, l := range lines {
+				fmt.Printf("  %s\n", l)
+			}
+		}
+	}
+	return nil
 }
 
 func (s *sweep) save(cr *CandidateResult) error {

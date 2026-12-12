@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -124,13 +125,78 @@ func benchArgs(flags map[string]string, t1 Tier1) ([]string, []string) {
 	return args, unmapped
 }
 
+// stallPoll is how often the watchdog looks at the bench log.
+var stallPoll = 10 * time.Second
+
+// autoStall is the default stall limit for a bench that goes up to the
+// given depths. llama-bench prints a progress marker per phase, and the
+// longest legitimate silence is the prefill of the deepest depth, so the
+// limit is 30 minutes plus that prefill at a pessimistic 15 t/s (Qwen's
+// 65k prefill takes 24 minutes at ~45 t/s; its 234k takes 3 hours at 22).
+// A bench that thrashes unified memory goes silent for much longer than
+// that - the case this exists for waited out an 8 hour timeout, four times.
+func autoStall(depths []int) time.Duration {
+	max := 0
+	for _, d := range depths {
+		if d > max {
+			max = d
+		}
+	}
+	return 30*time.Minute + time.Duration(float64(max)/15.0)*time.Second
+}
+
+// parseStall reads -t1-stall: "auto" (depth-aware default), "off"/"0"
+// (no watchdog), or an explicit duration.
+func parseStall(s string, depths []int) (time.Duration, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "auto":
+		return autoStall(depths), nil
+	case "off", "0", "none":
+		return 0, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("-t1-stall: want auto, off, or a duration like 90m: %q", s)
+	}
+	return d, nil
+}
+
+// watchStall calls onStall once if the file at path stops growing for
+// limit, then returns. It also returns when ctx is done.
+func watchStall(ctx context.Context, path string, limit, poll time.Duration, onStall func()) {
+	last, changed := int64(-1), time.Now()
+	tick := time.NewTicker(poll)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		st, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		if st.Size() != last {
+			last, changed = st.Size(), time.Now()
+			continue
+		}
+		if time.Since(changed) >= limit {
+			onStall()
+			return
+		}
+	}
+}
+
 // runTier1 executes 'llama bench' for one candidate and returns per-depth
 // results. depths overrides cfg.T1.Depths (resume: measure only what is
 // missing). timeout bounds the whole bench process (a hung GPU driver
-// otherwise blocks the sweep indefinitely); 0 disables the bound. A
-// cancelled ctx stops the bench (SIGTERM, then SIGKILL after 30s) and is
-// returned as ctx.Err().
-func runTier1(ctx context.Context, cfg *Config, cand *Candidate, llamaBin string, runDir string, depths []int, timeout time.Duration) ([]DepthResult, *benchMeta, error) {
+// otherwise blocks the sweep indefinitely); 0 disables the bound. stall,
+// when > 0, kills the bench if its log (one progress marker per phase)
+// stops growing for that long, which catches a hang or a memory thrash
+// hours before the timeout would. A cancelled ctx stops the bench
+// (SIGTERM, then SIGKILL after 30s) and is returned as ctx.Err().
+func runTier1(ctx context.Context, cfg *Config, cand *Candidate, llamaBin string, runDir string, depths []int, timeout, stall time.Duration, warm *gpuWarm) ([]DepthResult, *benchMeta, error) {
 	resolved := cfg.resolved(cand, 0)
 	if resolved == nil {
 		return nil, nil, fmt.Errorf("candidate %s: broken inherit chain", cand.Name)
@@ -154,6 +220,37 @@ func runTier1(ctx context.Context, cfg *Config, cand *Candidate, llamaBin string
 		args = append(args, "-m", cfg.Model)
 	}
 
+	// spend the GPU's boost allowance first, with this candidate's own flags,
+	// so the measured tests run in the sustained state (see warm.go).  A
+	// separate process is fine: reloading the model right after does not
+	// earn the boost back (measured: 28 W from the first second).
+	warm.run(ctx, cand.Name, func(stop context.Context) error {
+		wt := cfg.T1
+		wt.PP, wt.Gen, wt.Repeats, wt.Depths = 1024, 0, 100000, nil
+		wf, _ := benchArgs(resolved, wt)
+		wargs := append([]string{"bench"}, wf...)
+		if isHFRef(cfg.Model) {
+			wargs = append(wargs, "-hf", cfg.Model)
+		} else {
+			wargs = append(wargs, "-m", cfg.Model)
+		}
+		cmd := exec.CommandContext(stop, llamaBin, wargs...)
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+		cmd.WaitDelay = 30 * time.Second // then SIGKILL
+		guardOrphan(cmd)
+		err := withAffinity(pinCPUs(resolved), cmd.Run)
+		if stop.Err() != nil {
+			return nil // ended on purpose
+		}
+		if err == nil {
+			err = errors.New("exited on its own")
+		}
+		return fmt.Errorf("warm-up bench: %w", err)
+	})
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+
 	logPath := filepath.Join(runDir, fmt.Sprintf("tier1-%s.log", cand.Name))
 	logF, err := os.Create(logPath)
 	if err != nil {
@@ -166,7 +263,16 @@ func runTier1(ctx context.Context, cfg *Config, cand *Candidate, llamaBin string
 		benchCtx, cancel = context.WithTimeout(ctx, timeout)
 	}
 	defer cancel()
-	cmd := exec.CommandContext(benchCtx, llamaBin, args...)
+	runCtx, stopRun := context.WithCancel(benchCtx)
+	defer stopRun()
+	var stalled atomic.Bool
+	if stall > 0 {
+		go watchStall(runCtx, logPath, stall, stallPoll, func() {
+			stalled.Store(true)
+			stopRun()
+		})
+	}
+	cmd := exec.CommandContext(runCtx, llamaBin, args...)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 30 * time.Second // then SIGKILL
 	guardOrphan(cmd)
@@ -177,10 +283,16 @@ func runTier1(ctx context.Context, cfg *Config, cand *Candidate, llamaBin string
 		fmt.Fprintf(cf, "$ %s %s\n", llamaBin, strings.Join(args, " "))
 		cf.Close()
 	}
+	clocks := startBenchClocks(logPath)
 	err = withAffinity(pinCPUs(resolved), cmd.Run)
+	stopRun() // ends the watcher
+	ends := clocks.stop()
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
+		}
+		if stalled.Load() {
+			return nil, nil, fmt.Errorf("llama bench stalled: no output for %s (hung, or thrashing memory?), killed; see %s", stall, logPath)
 		}
 		if errors.Is(benchCtx.Err(), context.DeadlineExceeded) {
 			return nil, nil, fmt.Errorf("llama bench timed out after %s (hung?), see %s", timeout, logPath)
@@ -244,8 +356,23 @@ func runTier1(ctx context.Context, cfg *Config, cand *Candidate, llamaBin string
 
 	var out []DepthResult
 	now := time.Now().UTC().Format(time.RFC3339)
+	pos := map[int]int{} // a depth's place in the -d list, which is its place in the run
+	listed := t1.Depths
+	if len(listed) == 0 {
+		listed = []int{0}
+	}
+	for i, d := range listed {
+		if _, dup := pos[d]; !dup {
+			pos[d] = i
+		}
+	}
 	for d, a := range results {
 		r := DepthResult{Depth: d, PromptN: a.promptN, At: now}
+		if i, ok := pos[d]; ok {
+			if g, ok := clockAtDepth(ends, t1, i); ok {
+				r.GPUMHz, r.GPUTempC = g.MHz, g.TempC
+			}
+		}
 		if a.TG {
 			r.TG = a.tg
 		}

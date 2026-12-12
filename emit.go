@@ -25,6 +25,7 @@ type ranking struct {
 	Depth    int      // the one depth every ranked candidate was compared at
 	Ranked   int      // how many candidates took part
 	Excluded []string // candidates with rows in the phase but none at Depth
+	Deepest  int      // the deepest depth any candidate measured in the phase
 }
 
 func phaseRows(cr *CandidateResult, phase string) []DepthResult {
@@ -104,6 +105,13 @@ func rankRun(m *RunManifest, cfg *Config, phase string, depth int, metric, only 
 	}
 
 	out := &ranking{Phase: phase}
+	for _, c := range cells {
+		for d := range c.byDep {
+			if d > out.Deepest {
+				out.Deepest = d
+			}
+		}
+	}
 	if depth <= 0 {
 		// deepest depth shared by every candidate
 		for d := range cells[0].byDep {
@@ -216,6 +224,10 @@ func runEmit(args []string, stdout, stderr io.Writer) error {
 	if len(rk.Excluded) > 0 {
 		sort.Strings(rk.Excluded)
 		fmt.Fprintf(stderr, "; no row at that depth: %s", strings.Join(rk.Excluded, ", "))
+	}
+	if rk.Deepest > rk.Depth {
+		// typical after `run -screen`: only the finalists were measured deep
+		fmt.Fprintf(stderr, "\nnote: some candidates were measured down to depth %d; rank those with -depth %d", rk.Deepest, rk.Deepest)
 	}
 	// rank by -metric, but show both axes: the pp/tg winner can differ
 	fmt.Fprintf(stderr, "\nwinner by %s: %s (tg %.2f, pp %.1f t/s at depth %d, from %s)\n",

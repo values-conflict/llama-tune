@@ -1,7 +1,9 @@
 package main
 
 import (
+	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -208,7 +210,6 @@ func TestCmdPlanEndToEnd(t *testing.T) {
 		"[kv-q8_0]",
 		"[ubatch-512]",
 		"tier2 = no",
-		"[spec-ngram]",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("plan output lacks %q", want)
@@ -238,5 +239,138 @@ func TestCmdPlanFailsClearlyWhenNothingCanBeProbed(t *testing.T) {
 	}
 	if out != "" {
 		t.Errorf("a failed plan must not emit a config:\n%s", out)
+	}
+}
+
+// planOutputFor is planOutput for a model the caller wrote.
+func planOutputFor(t *testing.T, model string, args ...string) string {
+	t.Helper()
+	bin, _ := fakeBin(t)
+	var err error
+	out := captureStdout(t, func() {
+		err = cmdPlan(append([]string{"-hf", model, "-llama-bin", bin, "-os-reserve", "0", "-margin", "0"}, args...))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// Without MTP the baseline already runs ngram-mod with the planned values, so
+// a [spec-ngram] section would measure the same flags twice: on Inkling the
+// pair scored 18% apart (15.29 vs 12.91 t/s) from where in the sweep each
+// ran, and screening promoted on that.  With MTP the baseline is the draft
+// model and ngram is a real alternative.
+func TestPlanDoesNotEmitACandidateIdenticalToTheBaseline(t *testing.T) {
+	cfg, err := parseConfigString(planOutputFor(t, newTestModel(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := candidateNamed(cfg, "spec-ngram"); c != nil {
+		t.Errorf("a model without MTP got a spec-ngram candidate: it duplicates the baseline")
+	}
+	assertNoDuplicateCandidates(t, cfg)
+
+	mtp := writeFile(t, filepath.Join(t.TempDir(), "mtp.gguf"), ggufBytes(
+		append(testModelKVs(), kvU32("llama.nextn_predict_layers", 1)),
+		append(testModelTensors(), "blk.3.nextn.eh_proj.weight")))
+	cfg, err = parseConfigString(planOutputFor(t, mtp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := candidateNamed(cfg, "spec-ngram")
+	if c == nil {
+		t.Fatal("an MTP model lost its spec-ngram candidate")
+	}
+	if f := cfg.resolved(c, 0); f["spec-type"] != "ngram-mod" {
+		t.Errorf("spec-ngram resolves to %v", f)
+	}
+	assertNoDuplicateCandidates(t, cfg)
+}
+
+func candidateNamed(cfg *Config, name string) *Candidate {
+	for i := range cfg.Candidates {
+		if cfg.Candidates[i].Name == name {
+			return &cfg.Candidates[i]
+		}
+	}
+	return nil
+}
+
+// assertNoDuplicateCandidates fails when two candidates resolve to the same
+// flags (resolveAutoSpec applied, as a run would).
+func assertNoDuplicateCandidates(t *testing.T, cfg *Config) {
+	t.Helper()
+	seen := map[string]string{}
+	for i := range cfg.Candidates {
+		c := &cfg.Candidates[i]
+		f := cfg.resolved(c, 0)
+		if f == nil {
+			continue
+		}
+		resolveAutoSpec(f, false)
+		keys := make([]string, 0, len(f))
+		for k := range f {
+			keys = append(keys, k+"="+f[k])
+		}
+		sort.Strings(keys)
+		sig := strings.Join(keys, " ")
+		if prev, dup := seen[sig]; dup {
+			t.Errorf("candidates %s and %s resolve to the same flags: %s", prev, c.Name, sig)
+		}
+		seen[sig] = c.Name
+	}
+}
+
+func TestTier1DepthsAreShallowWhateverTheContext(t *testing.T) {
+	for ctx, want := range map[int][]int{
+		1048576: {4096, 8192, 16384},
+		16384:   {4096, 8192, 16384},
+		8192:    {4096, 8192},
+		4096:    {4096},
+		3000:    {1024, 2048}, // too small for 4k: from 1k
+		512:     {512},        // smaller than any rung: the context itself
+	} {
+		if got := tier1Depths(ctx); !reflect.DeepEqual(got, want) {
+			t.Errorf("tier1Depths(%d) = %v, want %v", ctx, got, want)
+		}
+	}
+}
+
+// Tier 1 is llama-bench: it is where prompt-processing knobs and the reference
+// are measured without a server, not where the tg-vs-depth curve is.  A cache
+// type only changes the curve, which tier 2 measures on the real server, so
+// those candidates skip tier 1; a ladder to 64k would prefill every depth
+// again for numbers tier 2 already has (tg agreed within 1-2% on Qwen).
+func TestPlanKeepsTier1ShallowAndOnlyForWhatNeedsIt(t *testing.T) {
+	t.Setenv("FAKE_BUFFERS", "1")
+	out, err := planOutput(t, "-mem", "20000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := parseConfigString(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []int{4096, 8192}; !reflect.DeepEqual(cfg.T1.Depths, want) {
+		t.Errorf("tier-1 depths = %v, want %v (the test model's context is 8192)", cfg.T1.Depths, want)
+	}
+	seen := map[string]bool{}
+	for _, c := range cfg.Candidates {
+		switch {
+		case strings.HasPrefix(c.Name, "kv-"):
+			seen["kv"] = true
+			if !c.NoTier1 {
+				t.Errorf("%s changes only the cache type, which tier 2 measures: it should skip tier 1", c.Name)
+			}
+		case c.Name == "baseline-nospec" || strings.HasPrefix(c.Name, "ubatch-") || strings.HasPrefix(c.Name, "threads-"):
+			seen["t1"] = true
+			if c.NoTier1 {
+				t.Errorf("%s is what tier 1 is for", c.Name)
+			}
+		}
+	}
+	if !seen["kv"] || !seen["t1"] {
+		t.Errorf("the plan has no kv candidate or no tier-1 candidate to check (seen %v):\n%s", seen, out)
 	}
 }

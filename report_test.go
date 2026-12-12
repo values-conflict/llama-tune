@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -192,15 +193,16 @@ func TestTSVAndMarkdown(t *testing.T) {
 		Model: "org/m:q4", Time: "now", Build: "42 (abc)",
 		Candidates: []CandidateResult{
 			{Name: "base", T1: []DepthResult{row(1000, 100, 10.3)},
-				T2: []DepthResult{{Depth: 4000, PromptN: 3900, PP: 50, TG: 5, DraftN: 4, DraftAcc: 3}}},
+				T2: []DepthResult{{Depth: 4000, PromptN: 3900, PP: 50, TG: 5, DraftN: 4, DraftAcc: 3, GPUMHz: 2400, GPUTempC: 61}}},
 			{Name: "broken", T2Skip: "server failed to load", Errors: []string{"tier2: boom"}},
 		},
 	}
 	tsv := m.tsv()
 	for _, want := range []string{
 		"phase\tcandidate\tdepth",
-		"tier1\tbase\t1000\t0\t100.000\t10.300\t\n",
-		"tier2\tbase\t4000\t3900\t50.000\t5.000\t0.750\n",
+		"phase\tcandidate\tdepth\tprompt_n\tpp_tps\ttg_tps\tdraft_acc\tgpu_mhz\tgpu_temp_c\n",
+		"tier1\tbase\t1000\t0\t100.000\t10.300\t\t\t\n", // no clock recorded: empty columns
+		"tier2\tbase\t4000\t3900\t50.000\t5.000\t0.750\t2400\t61\n",
 	} {
 		if !strings.Contains(tsv, want) {
 			t.Errorf("tsv lacks %q:\n%s", want, tsv)
@@ -223,5 +225,136 @@ func TestTSVAndMarkdown(t *testing.T) {
 	}
 	if pct(0, 5) != 0 || pct(10, 15) != 50 {
 		t.Error("pct")
+	}
+}
+
+// clocksRun builds a manifest whose tier-2 rows carry the given clocks:
+// candidate name -> depth -> MHz.
+func clocksRun(rows map[string]map[int]int, order ...string) *RunManifest {
+	m := &RunManifest{}
+	for _, name := range order {
+		cr := CandidateResult{Name: name}
+		var depths []int
+		for d := range rows[name] {
+			depths = append(depths, d)
+		}
+		sort.Ints(depths)
+		for _, d := range depths {
+			cr.T2 = append(cr.T2, DepthResult{Depth: d, PP: 100, TG: 10, GPUMHz: rows[name][d]})
+		}
+		m.Candidates = append(m.Candidates, cr)
+	}
+	return m
+}
+
+// the clocks of the Inkling sweep that scored one config 18% apart: the first
+// candidate ran on a cool GPU, everything after at the sustained limit.
+func TestClockOutliersFlagTheBoostedRows(t *testing.T) {
+	m := clocksRun(map[string]map[int]int{
+		"baseline":   {4096: 2313, 16384: 2410, 65536: 1807},
+		"spec-ngram": {4096: 1646, 16384: 1733, 65536: 1802},
+		"threads-24": {4096: 1690, 16384: 1700},
+	}, "baseline", "spec-ngram", "threads-24")
+	by := clockOutliers(m)
+	// 65536 has two clocks only: no norm to compare against, nothing said
+	want := []clockOutlier{{4096, 2313, 1690}, {16384, 2410, 1733}}
+	if len(by) != 1 || !reflect.DeepEqual(by["baseline"], want) {
+		t.Fatalf("outliers = %+v", by)
+	}
+	note := clockNote(by["baseline"])
+	for _, w := range []string{depthLabel(4096) + ", " + depthLabel(16384), "2313-2410 MHz", "+37% to +39%", "same depth", "may not compare"} {
+		if !strings.Contains(note, w) {
+			t.Errorf("note %q lacks %q", note, w)
+		}
+	}
+	w := clockWarning(m)
+	for _, s := range []string{"2 tier-2 row(s)", "baseline", "same depth", "-gpu-warm"} {
+		if !strings.Contains(w, s) {
+			t.Errorf("warning %q lacks %q", w, s)
+		}
+	}
+	// the note sits under the tier-2 table and nowhere else
+	md := m.markdown()
+	tier2 := md[strings.Index(md, "## tier2"):]
+	if !strings.Contains(tier2, "- baseline: "+depthLabel(4096)+", "+depthLabel(16384)+" measured at 2313-2410 MHz") || strings.Contains(md[:strings.Index(md, "## tier2")], "MHz") {
+		t.Errorf("markdown:\n%s", md)
+	}
+}
+
+// the run with the warm-up on, every candidate at the sustained limit.  The
+// clock creeps up with depth (1627 MHz at 1k, 1862 at 65k) for all of them;
+// compared against the median of the whole run (1662 MHz) the 65k rows were
+// +12% and raised a warning.  Compared at their own depth they agree to 3%.
+func TestClockOutliersAcceptTheSustainedClockCreepingUpWithDepth(t *testing.T) {
+	m := clocksRun(map[string]map[int]int{
+		"baseline":        {1024: 1638, 4096: 1627, 8192: 1662, 16384: 1712, 65536: 1801},
+		"baseline-nospec": {1024: 1631, 4096: 1653, 8192: 1661, 16384: 1709, 65536: 1856},
+		"threads-24":      {4096: 1652, 8192: 1662, 16384: 1694, 32768: 1776, 65536: 1862},
+	}, "baseline", "baseline-nospec", "threads-24")
+	if by := clockOutliers(m); len(by) != 0 {
+		t.Errorf("flagged %+v", by)
+	}
+	if w := clockWarning(m); w != "" {
+		t.Errorf("warning = %q", w)
+	}
+	if strings.Contains(m.markdown(), "power state") {
+		t.Error("a clean run grew a clock note")
+	}
+	// the sweep with -gpu-warm on, one depth: 1639, 1631, 1628 MHz
+	m = clocksRun(map[string]map[int]int{
+		"baseline": {4096: 1639}, "ub256": {4096: 1631}, "threads-8": {4096: 1628},
+	}, "baseline", "ub256", "threads-8")
+	if by := clockOutliers(m); len(by) != 0 {
+		t.Errorf("flagged %+v", by)
+	}
+	// nothing recorded (another vendor, or an old run.json): nothing to say
+	if by := clockOutliers(clocksRun(map[string]map[int]int{"a": {4096: 0}, "b": {4096: 0}, "c": {4096: 0}}, "a", "b", "c")); by != nil {
+		t.Errorf("flagged rows without a clock: %+v", by)
+	}
+}
+
+func TestClockOutliersNeedPeersAndCatchThrottlingToo(t *testing.T) {
+	// two candidates are not a norm: which of them is the odd one out?
+	if by := clockOutliers(clocksRun(map[string]map[int]int{"a": {4096: 2500}, "b": {4096: 1800}}, "a", "b")); by != nil {
+		t.Errorf("two peers: %+v", by)
+	}
+	// a candidate that ran into a throttle is as incomparable as one that got a boost
+	m := clocksRun(map[string]map[int]int{"a": {4096: 1800}, "b": {4096: 1810}, "slow": {4096: 1300}}, "a", "b", "slow")
+	if by := clockOutliers(m); len(by["slow"]) != 1 || by["slow"][0].Median != 1800 {
+		t.Errorf("a throttled row was not flagged: %+v", by)
+	}
+}
+
+// Tier-1 rows carry a clock too, and are held to the same check against the
+// other candidates' tier-1 rows (never against tier 2: llama-bench and the
+// server load the GPU differently).  The note sits under the tier-1 table.
+func TestClockOutliersCoverTier1OnItsOwn(t *testing.T) {
+	m := clocksRun(map[string]map[int]int{
+		"a": {4096: 2400, 16384: 2400},
+		"b": {4096: 1700, 16384: 1700},
+		"c": {4096: 1710, 16384: 1710},
+	}, "a", "b", "c")
+	for i := range m.Candidates {
+		m.Candidates[i].T1, m.Candidates[i].T2 = m.Candidates[i].T2, nil
+	}
+	if by := clockOutliers(m); len(by) != 0 {
+		t.Errorf("tier-2 check read tier-1 rows: %+v", by)
+	}
+	w := clockWarning(m)
+	if !strings.Contains(w, "2 tier-1 row(s) (a)") || strings.Contains(w, "tier-2") || !strings.Contains(w, "under the tier-1 table") {
+		t.Errorf("warning = %q", w)
+	}
+	md := m.markdown()
+	i := strings.Index(md, "## tier1")
+	if i < 0 || !strings.Contains(md[i:], "- a: ") || !strings.Contains(md[i:], "2400 MHz") {
+		t.Errorf("no tier-1 note:\n%s", md)
+	}
+
+	// the same clocks split over the two tiers are nobody's outliers: each
+	// tier has only its own rows to compare with
+	mixed := clocksRun(map[string]map[int]int{"a": {4096: 2400}, "b": {4096: 1700}, "c": {4096: 1710}}, "a", "b", "c")
+	mixed.Candidates[0].T1, mixed.Candidates[0].T2 = mixed.Candidates[0].T2, nil
+	if w := clockWarning(mixed); w != "" {
+		t.Errorf("warning = %q", w)
 	}
 }

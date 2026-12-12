@@ -3,11 +3,13 @@ package main
 import (
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // fitProbe is the result of one `llama fit-params` call for a kv type.
@@ -124,6 +126,12 @@ type memModel struct {
 	wPlusC  map[string]int64   // weights + compute, per kv type
 	bounded map[string]bool    // kv whose memory does not scale with ctx
 	anchor  int                // ctx the projections were measured at
+
+	// buf, when set, replaces the fit-params extrapolation above with what
+	// real loads reported (weights, kv, and the ubatch x ctx compute
+	// buffer), evaluated at ubatch size ub.
+	buf *bufferModel
+	ub  int
 }
 
 func newMemModel(res *Resources, m *ggufModel, probes []fitProbe, marginMiB, osReserveMiB int64, anchorCtx int) *memModel {
@@ -193,6 +201,11 @@ func (mm *memModel) usable(kv string) bool {
 // per slot (weights are shared between slots, so this overestimates and
 // errs safe).
 func (mm *memModel) usageMiB(kv string, ctx, parallel int) int64 {
+	if mm.buf != nil {
+		if v, ok := mm.buf.UsageMiB(kv, ctx*parallel, mm.ub); ok {
+			return int64(math.Ceil(v))
+		}
+	}
 	if mm.bounded[kv] {
 		return int64(parallel) * mm.wPlusC[kv]
 	}
@@ -212,6 +225,11 @@ func (mm *memModel) fits(kv string, ctx, parallel int) (bool, int64) {
 func (mm *memModel) maxCtx(kv string, parallel int) int {
 	if !mm.usable(kv) {
 		return 0
+	}
+	if mm.buf != nil {
+		if n := mm.buf.MaxCtx(kv, mm.ub, parallel, float64(mm.envMiB-mm.margin)); n >= 0 {
+			return n
+		}
 	}
 	if mm.bounded[kv] {
 		if mm.envMiB-mm.margin-int64(parallel)*mm.wPlusC[kv] >= 0 {
@@ -240,6 +258,19 @@ func (mm *memModel) cacheRamMiB(kv string, ctx, parallel int) int64 {
 		v = 16384
 	}
 	return v
+}
+
+// tier1Depths is the tier-1 depth ladder for a context: 4k to 16k, or from 1k
+// when the context is too small for that.
+func tier1Depths(ctx int) []int {
+	d := ladder(minInt(ctx, 16384), 4096)
+	if len(d) == 0 {
+		d = ladder(ctx, 1024)
+	}
+	if len(d) == 0 {
+		d = []int{ctx}
+	}
+	return d
 }
 
 func ladder(max, step int) []int {
@@ -275,6 +306,10 @@ func cmdPlan(args []string) error {
 	margin := fs.Int64("margin", 1024, "memory margin to keep free, MiB")
 	osReserve := fs.Int64("os-reserve", 2560, "memory reserved for the OS/container bookkeeping, MiB")
 	minTradeoffCtx := fs.Int("min-ctx", 32768, "smallest ctx to offer in parallel trade-off sections")
+	noLoadProbe := fs.Bool("no-load-probe", false, "skip loading the model to measure its real buffers (faster, but trusts fit-params, which misses buffers that grow with ubatch x ctx)")
+	probeUBs := fs.String("probe-ubs", "256,512,1024", "ubatch sizes to load-probe, comma-separated; the baseline's and the tier-1 ubatch ladder come from these")
+	probeTimeout := fs.Duration("probe-timeout", 10*time.Minute, "how long one load probe may take to come up")
+	memOverride := fs.Int64("mem", 0, "plan against this many MiB of memory instead of the detected amount (0 = detect)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -300,6 +335,13 @@ func cmdPlan(args []string) error {
 	res, err := probeResources()
 	if err != nil {
 		return err
+	}
+	if *memOverride > 0 {
+		res.MemAvailMiB = *memOverride
+	}
+	ubList, err := parseIntList(*probeUBs)
+	if err != nil {
+		return fmt.Errorf("-probe-ubs: %w", err)
 	}
 
 	kvTypes, err := kvTypesFromBinary(*llamaBin)
@@ -416,6 +458,36 @@ func cmdPlan(args []string) error {
 		fmt.Fprintf(os.Stderr, "note: %d does not fully fit with %s kv; using ctx %d\n", target, primaryKV, ctxSize)
 	}
 
+	// Load probes: fit-params misses buffers that grow with ubatch x ctx
+	// (Inkling-2: ~200 bytes per pair, 100x Qwen's), so measure them by
+	// really loading the model, and pick the baseline's ubatch and ctx from
+	// what actually fits.
+	chosenUB := 1024 // the historical default, when nothing was probed
+	var buf *bufferModel
+	var choice batchChoice
+	var probeNotes []string
+	if !*noLoadProbe {
+		pr := mm.probes[primaryKV]
+		tgt := probeTarget{LlamaBin: *llamaBin, Model: *model, Local: local, NGL: "all", Timeout: *probeTimeout}
+		if pr.OT != "" {
+			tgt.NGL, tgt.OT = pr.NGl, pr.OT
+		}
+		buf, probeNotes = probeBuffers(tgt, primaryKV, ctxSize, 4096, ubList, func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) })
+		if buf != nil {
+			mm.buf = buf
+			choice = chooseBatching(buf, primaryKV, float64(mm.envMiB-mm.margin), ctxSize, *minTradeoffCtx, 512)
+			chosenUB = choice.UB
+			mm.ub = chosenUB
+			fmt.Fprintf(os.Stderr, "load probe: %s\n", choice.Reason)
+			if choice.Ctx > 0 && choice.Ctx < ctxSize {
+				fmt.Fprintf(os.Stderr, "note: ctx %d does not fit with %s kv at any probed ubatch; using ctx %d\n", ctxSize, primaryKV, choice.Ctx)
+				ctxSize = choice.Ctx
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "note: load probes gave no usable buffer model; falling back to the fit-params projections\n")
+		}
+	}
+
 	baseOK, _ := mm.fits(primaryKV, ctxSize, 1)
 	cacheRam := mm.cacheRamMiB(primaryKV, ctxSize, 1)
 	if !baseOK {
@@ -442,6 +514,26 @@ func cmdPlan(args []string) error {
 	}
 	c("# hardware: %s", res.String())
 	c("# memory model: envelope %d MiB (margin %d, os reserve %d)", mm.envMiB, *margin, *osReserve)
+	if buf != nil {
+		c("# load probes (real loads, kv %s, flash-attn on): weights %.0f MiB; per ubatch, in MiB:", buf.KV, buf.Weights)
+		for _, ub := range buf.UBs() {
+			f := buf.Fits[ub]
+			c("#   ubatch %-5d compute %.0f + %.4f*ctx, kv %.0f + %.4f*ctx", ub, f.CA, f.CS, f.KVA, f.KVS)
+		}
+		var fr []string
+		for _, p := range choice.Frontier {
+			if p.MaxCtx >= 1<<30 {
+				fr = append(fr, fmt.Sprintf("ubatch %d: any", p.UB))
+			} else {
+				fr = append(fr, fmt.Sprintf("ubatch %d: %d", p.UB, floorTo(p.MaxCtx, 1024)))
+			}
+		}
+		c("# largest ctx that fits (1 slot): %s", strings.Join(fr, ", "))
+		c("# baseline: %s", choice.Reason)
+	}
+	for _, n := range probeNotes {
+		c("# load probe: %s", n)
+	}
 	for _, p := range probes {
 		if p.Err != nil {
 			c("# fit kv=%s: probe failed", p.KV)
@@ -490,11 +582,22 @@ func cmdPlan(args []string) error {
 	c("# prompt cache sized from the projected headroom (0 = no room left)")
 	c("cache-ram = %d", cacheRam)
 	c("")
+	// Tier 1 is llama-bench: no server, so it isolates what a server run cannot
+	// (prompt processing under different batch sizes, kernel-level switches,
+	// the thread count), and it reads the same on every run.  It is not where
+	// the tg-vs-depth curve is measured: that is tier 2, on the real server,
+	// and a llama-bench ladder to 64k mostly repeats it (tg agreed within 1-2%
+	// on Qwen) at the price of prefilling every depth again.  So its depths are
+	// shallow, and the candidates that only change the curve skip it.
+	t1Depths := tier1Depths(ctxSize)
+	t1ctx := t1Depths[len(t1Depths)-1]
+	c("# tier 1 (llama-bench) is for prompt processing and kernel-level knobs at shallow depths;")
+	c("# the tg-vs-depth curve is tier 2's job, so tier-1 depths are kept shallow")
 	c("[tier1]")
 	c("pp = 4096")
 	c("gen = 64")
 	c("repeats = 2")
-	c("depths = %s", joinInts(ladder(minInt(ctxSize, 65536), 1024)))
+	c("depths = %s", joinInts(t1Depths))
 	c("")
 	c("[tier2]")
 	c("gen = 64")
@@ -514,7 +617,7 @@ func cmdPlan(args []string) error {
 	c("threads = %d", res.PhysicalCPUs)
 	c("flash-attn = true")
 	c("batch-size = 4096")
-	c("ubatch-size = 1024")
+	c("ubatch-size = %d", chosenUB)
 	if m.MTP {
 		c("spec-type = draft-mtp")
 		c("spec-draft-n-max = 2")
@@ -540,6 +643,10 @@ func cmdPlan(args []string) error {
 		c("")
 	} else {
 		c("# note: no-fa forces f16 kv; that fits ctx %d on this machine (global is %d)", noFaCtx, ctxSize)
+		if buf != nil {
+			c("# (the load probes ran with flash-attn on; with it off the compute buffer is larger -")
+			c("# 1.4x-3x on the models measured so far - so this ctx is optimistic)")
+		}
 		c("[no-fa]")
 		c("inherit = baseline-nospec")
 		c("flash-attn = false")
@@ -583,6 +690,7 @@ func cmdPlan(args []string) error {
 		c("cache-type-k = %s", p.KV)
 		c("cache-type-v = %s", p.KV)
 		c("spec-type = none")
+		c("tier1 = no") // a cache type changes the curve over depth, which tier 2 measures
 		c("depths = %s", joinInts(ladder(minInt(ctxSize, 131072), 4096)))
 		c("")
 	}
@@ -618,8 +726,28 @@ func cmdPlan(args []string) error {
 		c("")
 	}
 
-	// prompt processing: ubatch ladder, cheap enough to run in tier1 only
-	for _, ub := range []int{512, 2048} {
+	// prompt processing: ubatch ladder, cheap enough to run in tier1 only.
+	// With a buffer model the ladder is the probed ubatch sizes (the rest are
+	// unmeasured, and Inkling-2's ubatch 2048 was OOM-killed mid-bench), and
+	// only those whose tier-1 context fits; without one it is the old pair.
+	ladderUBs := []int{512, 2048}
+	t1need := t1ctx + 4096 + 64 // the deepest tier-1 depth plus its pp/gen tokens: what llama-bench allocates
+	if buf != nil {
+		ladderUBs = nil
+		for _, ub := range buf.UBs() {
+			if ub != chosenUB {
+				ladderUBs = append([]int{ub}, ladderUBs...) // ascending
+			}
+		}
+	}
+	for _, ub := range ladderUBs {
+		if buf != nil {
+			if use, ok := buf.UsageMiB(primaryKV, t1need, ub); ok && use > float64(mm.envMiB-mm.margin) {
+				c("# ubatch %d: needs ~%.0f MiB at tier-1 depth %d but only %d MiB is usable, skipping", ub, use, t1ctx, mm.envMiB-mm.margin)
+				c("")
+				continue
+			}
+		}
 		c("# prompt processing only: llama-bench pp tests, no server needed")
 		c("[ubatch-%d]", ub)
 		c("inherit = baseline-nospec")
@@ -655,14 +783,20 @@ func cmdPlan(args []string) error {
 			c("")
 		}
 	}
-	c("[spec-ngram]")
-	c("inherit = baseline-nospec")
-	c("spec-type = ngram-mod")
-	c("spec-ngram-mod-n-min = 48")
-	c("spec-ngram-mod-n-max = 64")
-	c("spec-ngram-mod-n-match = 24")
-	c("tier1 = no")
-	c("")
+	// without MTP the baseline already is ngram-mod with these values, so this
+	// section would measure the same flags twice (on Inkling the two scored
+	// 18% apart purely from when in the sweep each ran, see the README); with
+	// MTP it is the comparison against the draft model
+	if m.MTP {
+		c("[spec-ngram]")
+		c("inherit = baseline-nospec")
+		c("spec-type = ngram-mod")
+		c("spec-ngram-mod-n-min = 48")
+		c("spec-ngram-mod-n-max = 64")
+		c("spec-ngram-mod-n-match = 24")
+		c("tier1 = no")
+		c("")
+	}
 
 	// memory/capacity trade-offs, commented out: each section is a
 	// (ctx, parallel) point that fits, with the prompt cache it leaves room for

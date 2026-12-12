@@ -8,6 +8,80 @@ Built for a specific setup: an AMD HX 370 (Zen 5, Radeon 890M iGPU, unified
 memory) running `llama-server` with Vulkan, but the tool is generic - any
 model, any build, any set of flags.
 
+## The GPU's power budget changes your results (and what `run` does about it)
+
+On an APU the GPU shares a package power budget with the CPU, and the
+firmware spends it in two stages: a boost allowance when a load starts, then
+a lower sustained limit.  Measured on the HX 370 (Inkling-2, back-to-back
+15k-token requests, power and clock sampled every 2 s):
+
+| time under load | package power | GPU clock | pp / tg |
+|---|---|---|---|
+| first 2-4 min | 45 W | 2400-2640 MHz | 120 / 12.6 t/s |
+| after that | 28 W | 1630-1880 MHz | 103 / 10.7 t/s |
+
+The edge temperature sat at 60 C the whole time, so this is a power limit,
+not heat.  The 15% drop is the same request on the same config.  The boost
+is the right behavior for everyday use (short prompts and quick replies
+finish inside it), but it is poison for a benchmark: a candidate that starts
+cold is measured at the boost, one that follows another at the sustained
+limit, and the order decides the ranking.  The same flags scored 15.29 and
+12.91 t/s at 4k (2313 and 1646 MHz), then 9.343 and 9.378 at 65k once both
+ran at ~1800 MHz.  Screening ranks by those numbers, so it inherits the
+error.
+
+The boost allowance also earns itself back while the GPU idles, roughly a
+second of boost per second of idle (30 s idle gave ~45 s of boost, 120 s
+gave ~100 s).  A candidate restart is an idle gap, so warming up once at the
+start of a sweep would not be enough.  Instead, `run` warms the GPU before
+every measurement it starts: after each server comes up (tier 2) and before
+each `llama bench` (tier 1; the warm-up is a bench with the same flags, and
+reloading the model afterwards does not earn the boost back).  The warm-up
+puts real load on the GPU while watching the package power, and stops when
+the power has dropped from its peak and held steady for 30 s, about 4
+minutes into a cold start (measured: 4m26s, boost plus model load) and
+about 50 seconds when the previous candidate just left the GPU in the
+sustained state:
+
+    [baseline] GPU warm-up: peak 52 W, settled at 29 W after 4m26s
+
+Once a warm-up has shown where the machine settles, later ones stop as soon
+as the power is steady there.  Hardware with no boost never drops, so its
+first warm-up runs to the cap (`warm-up: still at 45 W ... no drop seen`)
+and the rest stop quickly.  Every measured row then runs in the state a long
+prefill or an agent session actually gets, which is the state worth tuning
+for.
+
+    -gpu-warm auto|off|CAP    default auto: on where amdgpu reports power
+                              (otherwise off), at most 8m per warm-up;
+                              give a duration to change the cap
+
+`run` records the clock next to every tier-2 row (`gpu_mhz`, `gpu_temp_c` in
+run.json, the last two columns of results.tsv) so you can check: the clock
+should sit near its sustained value from the first row to the last.
+`report` does this check for you: any tier-2 row whose clock is more than
+10% from the median of the candidates measured at the same depth gets a note
+under the table, and `run` prints a warning when it finishes.  The
+comparison is per depth, and needs three candidates at that depth to have a
+norm, because even the sustained clock creeps up with depth (1627 MHz at 1k
+to 1862 at 65k, the same for every candidate).  A flagged row was measured
+in a different power state (a boost longer than the warm-up cap, or
+`-gpu-warm off`), so its tg may not compare with the others.
+
+The warm-up has a price: about 4.5 minutes once on a cold start, then about
+50 seconds per server start and per `llama bench` (measured on Inkling-2).
+A deep sweep that takes hours does not notice; a short one does (half of a
+16-minute, three-candidate test was warm-up).
+
+Qwen3.8-27B decode is memory-bound and barely notices any of this (5.2 t/s
+at 2277 MHz, 5.15 at 1729), so a dense model sweep can use `-gpu-warm off`.
+MoE models like Inkling-2 are the ones that need it.
+
+Not covered: within the sustained state decode runs ~100 MHz below prefill,
+so the clock wobbles ~5% between phases of one request.  Pinning the clock
+below the sustained floor removes that too, but it is a root-only host
+change that lowers every number, so this tool does not ask for it.
+
 ## Commands
 
     llama-tune scan <model> [model...]
@@ -30,10 +104,13 @@ model, any build, any set of flags.
     llama-tune plan [flags]
         Generate a sweep config from the model and the local hardware.
         Scans the gguf (MTP, MoE, trained ctx), probes each kv cache
-        type with `llama fit-params` (so per-type memory fit is
-        authoritative), reads the CPU topology, and emits an .ini on
-        stdout ready for `run`. Progress goes to stderr, so
-        `llama-tune plan ... > sweep.ini` works.
+        type with `llama fit-params`, really loads the model a few times
+        to read its actual buffer sizes (see "load probes" below), reads
+        the CPU topology, and emits an .ini on stdout ready for `run`.
+        Progress goes to stderr, so `llama-tune plan ... > sweep.ini`
+        works. Flags: -ctx, -margin, -os-reserve, -min-ctx, -mem MiB
+        (plan against this much memory instead of the detected amount),
+        -probe-ubs 256,512,1024, -probe-timeout, -no-load-probe.
 
     llama-tune emit -run run-1 [flags]
         Print the winning candidate of a run as a models.ini section
@@ -63,6 +140,16 @@ run flags:
     -t1-timeout DUR     wall-clock bound per `llama bench` process (default: 8h,
                         0 = none); a hung GPU driver otherwise blocks the
                         sweep indefinitely
+    -t1-stall DUR       kill a `llama bench` whose log has not grown for this
+                        long (default: auto = 30 min plus the deepest depth
+                        prefilled at 15 t/s; off = disabled)
+    -gpu-warm CAP       before measuring each server/bench, load the GPU until its
+                        power settles out of the firmware boost (default: auto =
+                        on where amdgpu reports power, 8m cap; off; or a cap)
+    -screen DEPTH       tier-2 screening, see "Making a sweep faster"
+    -promote N          with -screen: at most N candidates go deeper (default 3)
+    -promote-margin F   with -screen: ... those predicted within F of the best
+                        (default 0.10)
 
 Everything goes through the unified `llama` binary: `llama bench` for
 tier 1, `llama serve` for tier 2, `llama download` to get models on disk.
@@ -72,9 +159,19 @@ tier 1, `llama serve` for tier 2, `llama download` to get models on disk.
 Two phases, per candidate:
 
 - tier1 (llama-bench): no server, no spec decoding. Runs pp + tg tests at
-  each configured context depth. Fast and repeatable, used for the coarse
-  knobs (threads, flash attn, kv type, batch sizes). Candidates that use
-  speculative decoding are skipped here and only measured in tier2.
+  each configured context depth, at shallow depths (4k to 16k in a planned
+  config). It is for what a server run cannot isolate: the prompt-processing
+  knobs (batch and ubatch size, which have no tier-2 candidates of their own),
+  kernel-level switches such as flash attn, the thread count, and the reference
+  everything else is compared with. It is not where the tg-vs-depth curve is
+  measured: on Qwen its tg agreed with tier 2's within 1-2% while a clean
+  clock held, and a ladder to 64k prefills every depth again for numbers tier 2
+  already has. Candidates that only change the curve (the kv cache types) skip
+  it (`tier1 = no`), and candidates that use speculative decoding are skipped
+  here and only measured in tier2. Its pp is also a different number from
+  tier 2's: llama-bench times one 4096-token chunk at the depth, while a
+  server request times a whole prefill from empty (the average over it), and
+  on Qwen the first read 14-16% lower.
 - tier2 (live server): starts llama-server with the candidate's full flag
   set (this is where spec decoding, jinja, prompt cache, etc. are tested),
   waits for /health, sends a warmup request (shader compilation), then one
@@ -87,9 +184,98 @@ Two phases, per candidate:
   acceptance rate is over all drafted tokens). A depth is only recorded
   once all its repeats completed.
 
+On amdgpu, each row (tier 1 and tier 2) also records the shader clock and
+temperature when its measurement finished (`gpu_mhz`, `gpu_temp_c` in run.json,
+the last two columns of results.tsv; absent on other hardware).  For tier 2 that
+is the moment the request finished.  llama-bench only prints at the very end,
+so the tool reads the GPU while it runs and dates each test by the bench's
+progress markers: a tier-1 row's clock is the one its tg test ended at, to
+within a second. Read them next to the tg:
+on Inkling-2 the decode rate follows the clock (r = 0.95 over 26 requests,
+about 2% of tg per 100 MHz) and the clock depends on what ran just before -
+the same request decoded at 11.9 t/s on a cool GPU (2641 MHz) and 10.2 t/s
+right after two minutes of prefill (1895 MHz), with a spread of only
+0.2-0.3% within either condition. So a candidate's position in the sweep can
+move its number by more than the knob being tested (the cause is the
+power budget described at the top, which `-gpu-warm` works around). Qwen's dense decode is
+memory-bound and barely notices (5.2 t/s at 2277 MHz, 5.15 at 1729).
+
 Each run directory carries a manifest: model, llama.cpp build (number +
 commit, captured from the tool output/logs), config text, and results.
 `compare` relies on candidate names + depths lining up between runs.
+
+### Making a sweep faster
+
+Nearly all of a tier-2 sweep is prefill at the deepest depths. On
+Qwen3.8-27B (HX 370, Vulkan) one candidate takes 4.7 h: the 262144 depth
+alone is 3.0 h (64%) and the top two depths 86%; the 64-token decode is
+noise. Most candidates are one-knob variants that a shallow measurement
+already ranks, and time per token is very nearly linear in depth (attention
+cost is linear in context): `1/tg` over seven depths from 4k to 262k fits a
+line within 1.5%, and a line through only the four depths up to 32k
+predicts 65k within 0.7%, 131k within 0.3% and 262k within 2.6% (slightly
+optimistic).
+
+That holds when the fit has enough to work with. On Inkling-2 a line through
+only two depths (4096 and 16384, where tg moved 2.6%, less than the clock
+state alone moves it between runs) predicted 13.48 t/s at 65536 for the
+spec candidate; it measured 9.34, 31% lower (the prediction was 44% above
+the measurement). Much of that miss was the clock: the leader had been
+measured on a cool GPU (see the power budget at the top).  Re-run with the
+warm-up on and four depths up to 16384, the fit predicted 65536 for the two
+plain candidates at 7.36 and 7.37 t/s against 7.44 and 7.37 measured (within
+1%).  Use at least three depths up to the screen depth - `run` warns when
+there are fewer - and treat a prediction as a way to order candidates, not
+as a number.
+
+**n-gram speculation is never extrapolated.**  A candidate whose `spec-type`
+is `ngram-*` (or `auto` on a model without MTP) is always taken deeper, does
+not use up `-promote`, and shows `-` instead of a prediction.  Its tg is not
+a function of depth: in the same re-run the n-gram candidate's acceptance
+went 0.59, 0.02, 0.15, 0.60 across the depths, the fit predicted 3.80 t/s at
+65536, and it measured 9.43 (the best of the three).  Left to the fit it
+would have been dropped.  Draft-model speculation (`draft-mtp`) does not
+behave this way and is fitted like any other candidate.
+
+`run -screen 32768` uses that: every candidate is measured only up to the
+screen depth, then ranked by its predicted tg at the deepest configured
+depth, and only the leaders are measured further - at most `-promote`
+candidates within `-promote-margin` of the best, plus the config's first
+candidate (the reference), plus any candidate an earlier run already took
+deeper. Ranking by the *prediction* rather than the shallow number
+matters: a candidate that leads at 4k but loses speed faster with depth does
+not get promoted. A candidate with only one usable row cannot be
+extrapolated and counts as flat.
+
+A row measured at a shader clock far from the other candidates' at the same
+depth (the clock check in the report) was measured in another power state,
+so it is not on the candidate's line: it is left out of the fit, and the run
+says which depth it left out.  If that would leave fewer than two depths to
+fit, the row stays, because a fit through a doubtful row beats none.
+Once the leaders are measured at the deepest depth, the run prints each one's
+predicted against measured tg, and the candidates that stayed shallow get a
+note in results.md saying what they were predicted to reach and what the
+leader actually measured. A candidate predicted *above* the measured leader
+is called out as one that may lead.
+
+Resuming recomputes the decision from everything measured so far, so it is
+not always a no-op: if the leader came in below another candidate's
+prediction, that candidate is promoted the next time the same command runs
+(on Inkling-2, `spec-ngram` at 11.38 predicted against the leader's measured
+9.34). That is deliberate - the measurement is the new information - and
+`-promote` only caps the first round. Tier 1 is not screened (its depths are already shallow), and the synthetic
+tier-2 prompts inflate speculative acceptance at depth (see the notes), so
+read spec candidates' deep numbers as relative.
+
+After a screened run only the finalists have deep rows, so `emit` ranks at
+the deepest depth *everyone* has by default and says so on stderr; use
+`emit -depth 262144` to rank the finalists at the deepest depth.
+
+The depth cost is not the only one: a stalled bench used to hold a sweep for
+the whole `-t1-timeout` (8 h). `-t1-stall` watches the bench's progress log
+and kills it when it goes silent for longer than the deepest legitimate
+prefill could take. On Inkling-2 a thrashing bench sat for 8 h four times
+before this.
 
 ## Config format
 
@@ -118,7 +304,7 @@ parent's flags), an inherit cycle, a duplicate `[section]`, or
     ...
 
     [tier1]
-    depths = 1024, 16384, 65536 # context depths for llama-bench
+    depths = 4096, 16384        # context depths for llama-bench
     pp = 4096                   # prompt length for pp tests
     gen = 64                    # tokens for tg tests
     repeats = 2
@@ -172,16 +358,42 @@ the config work unchanged for gemma and friends.
    process run on (the scheduler affinity mask, which already reflects
    the cpuset; a cpuset like `8-15` is read as such, not as cpus 0-7).
    ggml's own memory views are not cgroup-aware, so
-   `plan` takes the *size* from `llama fit-params` (one probe per kv
-   type at your target ctx, at -lv 4 to read the "projected to use" line)
-   and the *envelope* from the cgroup limits; since size is linear in
-   ctx x slots, the whole (ctx, parallel) space falls out of arithmetic
-   from those anchors.
+   `plan` takes the *envelope* from the cgroup limits and the *size* from
+   measurements: `llama fit-params` (one probe per kv type at your target
+   ctx, at -lv 4 to read the "projected to use" line) for placement and
+   kv, and **load probes** for everything that grows with the batch size.
+   Since size is linear in ctx x slots, the whole (ctx, parallel) space
+   falls out of arithmetic from those anchors.
+
+   *Load probes.* `fit-params` does not see compute buffers that grow with
+   ubatch x ctx. On Inkling-2 (24 heads, a non-standard attention) that
+   buffer is ~200 bytes per (ubatch token x ctx token) - about 100x Qwen's,
+   whose flash-attention path needs only a 2-byte mask - so a plan sized
+   from `fit-params` asked for ctx 524288 and ubatch 1024: a 17 GiB model
+   plus a ~100 GiB buffer. `plan` therefore starts the real server at two
+   contexts (16384 and 4096) for each of `-probe-ubs` (smallest ubatch
+   first, stopping at the first that does not load), reads the weights, kv
+   and compute buffers from its log, and fits a line in ctx per ubatch.
+   From that model it picks the baseline's `ubatch-size` and `ctx-size`:
+   the largest ubatch that holds the full target ctx; failing that the
+   default (512) cut to the ctx that fits (at least `-min-ctx`), else the
+   largest ubatch that holds `-min-ctx`. The header comments show the
+   fitted lines and the largest ctx per ubatch, the tier-1 ubatch ladder is
+   the probed sizes whose llama-bench context fits (an unprobed 2048 is no
+   longer offered), and kv-type feasibility uses the same model. It costs
+   about one model load (~20 s) per probe, six by default. If a build logs
+   buffers in another format, or nothing loads, `plan` says so and falls
+   back to the `fit-params` projections (`-no-load-probe` skips them).
+   The probes run with flash-attn on; the `no-fa` section is flagged as
+   optimistic because the compute buffer is larger with it off.
 2. **active candidates** - a one-knob-at-a-time matrix over the feasible
    values: kv types that fit, flash-attn on/off, thread counts from the
    container's actual CPU view, spec variants from MTP detection, and a
    tier1-only ubatch ladder (batch/ubatch are prompt-processing knobs,
-   measured directly by llama-bench's pp test).
+   measured directly by llama-bench's pp test; the sizes come from the
+   load probes). The tier-1 depths are shallow (4k to 16k), and the kv
+   candidates skip tier 1 because a cache type only changes the curve over
+   depth, which tier 2 measures.
 3. **commented trade-off sections** - the speed-neutral decisions, with
    exact numbers: each `(ctx, parallel)` tuple that fits at or above
    `-min-ctx` (default 32k) becomes a commented section with the ctx,
@@ -290,8 +502,19 @@ Then rebuild the image with the different compile flags (e.g.
   acceptance (and makes pp look faster than real prompts). draft-mtp
   acceptance is largely unaffected. Read spec results as relative, and
   re-check the winner in real use.
+- ngram-mod's acceptance is also history-dependent, not just inflated: it
+  keeps a table of tokens seen across requests, so on Inkling-2 the same 8k
+  prompt drafted 35 tokens (12 accepted) on a fresh server, none at all with
+  a different header digit ("Benchmark sample 2-1." vs "3-1."), 53 (1
+  accepted) after an earlier request, and 58 (all accepted, 3.6x the speed)
+  the second time it was sent.  The runs are reproducible (the same sequence
+  gives the same numbers) and the warm-up does not change them (acceptance
+  was identical with it off and on), but an ngram number depends on the
+  exact ladder, order and repeats it was measured with, and says little
+  about real prompts.  Compare ngram candidates only within one run.
 - tier1 (llama-bench) measures without the server layer; expect small
-  differences from tier2 for the same flags.
+  differences from tier2 for the same flags.  Its pp differs more than its tg, since it times a chunk at the depth
+  and not a whole prefill (see "How a sweep works").
 - If a candidate's flag combination is invalid (e.g. q4_0 kv without
   flash attn on some backends), the server fails to start; the harness
   records the error and the log tail and continues with the next

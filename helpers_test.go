@@ -129,12 +129,23 @@ func newTestModel(t *testing.T) string {
 //	FAKE_SERVE_FAIL  `serve` exits 1 when its args contain this substring
 //	FAKE_HANG=1      measured completions never answer (warmup still does)
 //	FAKE_FIT_FAIL=1  `fit-params` exits 1
+//	FAKE_BENCH_HANG=1  `bench` prints one progress marker, then hangs
+//	FAKE_BENCH_CLOCKS=<file>  `bench` prints a marker per test and, as test k starts,
+//	                   writes a shader clock of 1000+100k MHz to <file> (a pp_dpm_sclk)
+//	FAKE_BUFFERS=1   `serve` reports Inkling-like buffer sizes (see fakeBuffers)
+//	FAKE_MEM_LIMIT   with FAKE_BUFFERS: fail to allocate beyond this many MiB
+//	FAKE_TG_BY_THREADS=1  tier-2 tg = --threads x (repeat+1), so candidates differ
+//	(a bench with -r 100000 is the GPU warm-up: it blocks until killed)
 
 func TestMain(m *testing.M) {
 	if os.Getenv("LLAMA_TUNE_FAKE") == "1" {
 		os.Exit(fakeLlama(os.Args[1:]))
 	}
 	healthPoll = 50 * time.Millisecond // fake servers come up in milliseconds
+	stallPoll = 20 * time.Millisecond  // the default stall limit is 30m+, so this cannot misfire
+	gpuSysRoot = "/nonexistent"        // never read the dev machine real GPU; tests opt in with a fixture
+	gpuPoll = 10 * time.Millisecond
+	benchPoll = 10 * time.Millisecond
 	os.Exit(m.Run())
 }
 
@@ -199,9 +210,30 @@ func fakeLlama(args []string) int {
 	switch args[0] {
 	case "bench":
 		fakeLogf("bench %s", joined)
+		if argAfter(args, "-r") == "100000" {
+			select {} // the GPU warm-up bench: runs until it is killed
+		}
+		if os.Getenv("FAKE_BENCH_HANG") == "1" {
+			// one progress marker, then silence: a hung or thrashing bench
+			fakeLogf("bench-pid %d", os.Getpid())
+			fmt.Fprintln(os.Stderr, "llama-bench: benchmark 1/2: starting")
+			select {}
+		}
 		threads, _ := strconv.Atoi(argAfter(args, "-t"))
 		p, _ := strconv.Atoi(argAfter(args, "-p"))
 		n, _ := strconv.Atoi(argAfter(args, "-n"))
+		if clk := os.Getenv("FAKE_BENCH_CLOCKS"); clk != "" {
+			depths := strings.Split(argAfter(args, "-d"), ",")
+			k := 0
+			for range depths {
+				for range 2 { // a pp test, then a tg test
+					k++
+					fmt.Fprintf(os.Stderr, "llama-bench: benchmark %d/%d: starting\n", k, 2*len(depths))
+					os.WriteFile(clk, []byte(fmt.Sprintf("0: 600Mhz \n1: %dMhz *\n", 1000+100*k)), 0644)
+					time.Sleep(100 * time.Millisecond)
+				}
+			}
+		}
 		var rows []map[string]any
 		for _, ds := range strings.Split(argAfter(args, "-d"), ",") {
 			d, _ := strconv.Atoi(ds)
@@ -246,6 +278,10 @@ func fakeLlama(args []string) int {
 			return 1
 		}
 		fmt.Fprintln(os.Stderr, "build: 42 (abc1234) with fake")
+		if os.Getenv("FAKE_BUFFERS") == "1" && !fakeBuffers(args) {
+			return 1
+		}
+		threads, _ := strconv.Atoi(argAfter(args, "--threads"))
 		mux := http.NewServeMux()
 		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") })
 		mux.HandleFunc("/v1/completions", func(w http.ResponseWriter, r *http.Request) {
@@ -263,17 +299,22 @@ func fakeLlama(args []string) int {
 				select {}
 			}
 			fakeLogf("completion depth-index=%d repeat=%d", idx, rep-1)
+			tg := float64(10 * rep) // repeat 0 -> 10, repeat 1 -> 20
+			if os.Getenv("FAKE_TG_BY_THREADS") == "1" {
+				tg = float64(threads) * float64(rep) // candidates differ by their --threads
+			}
 			json.NewEncoder(w).Encode(map[string]any{
 				"usage": map[string]any{"prompt_tokens": len(req.Prompt) / 5},
 				"timings": map[string]any{
 					"prompt_n":             len(req.Prompt) / 5,
 					"prompt_per_second":    float64(100 + idx),
 					"predicted_n":          req.MaxTokens,
-					"predicted_per_second": float64(10 * rep), // repeat 0 -> 10, repeat 1 -> 20
+					"predicted_per_second": tg,
 				},
 			})
 		})
 		port := argAfter(args, "--port")
+		fmt.Fprintf(os.Stderr, "srv  server_on_li: listening on http://127.0.0.1:%s\n", port)
 		if err := http.ListenAndServe("127.0.0.1:"+port, mux); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
@@ -303,4 +344,39 @@ func captureStdout(t *testing.T, fn func()) string {
 		fn()
 	}()
 	return <-done
+}
+
+// fakeBuffers prints the buffer sizes a model like Inkling would report
+// (weights 16000 MiB, a kv cache that grows with ctx, and a compute buffer
+// that grows with ubatch x ctx: ~0.0976 MiB per ctx token at ub 512), and
+// fails like llama does when FAKE_MEM_LIMIT (MiB) would be exceeded.
+func fakeBuffers(args []string) bool {
+	ctx, _ := strconv.Atoi(argAfter(args, "-c"))
+	ub, _ := strconv.Atoi(argAfter(args, "-ub"))
+	ratio := map[string]float64{"q4_0": 1, "iq4_nl": 1, "q8_0": 1.889, "f16": 3.556}[argAfter(args, "-ctk")]
+	if ratio == 0 {
+		ratio = 1
+	}
+	weights := 16000.0
+	kv := (50 + 0.009*float64(ctx)) * ratio
+	compute := 200 + 0.0976*float64(ub)/512*float64(ctx)
+	fmt.Fprintf(os.Stderr, "load_tensors:      Vulkan0 model buffer size = %.2f MiB\n", weights)
+	if limit, _ := strconv.ParseFloat(os.Getenv("FAKE_MEM_LIMIT"), 64); limit > 0 && weights+kv+compute > limit {
+		fmt.Fprintf(os.Stderr, "ggml_gallocr_reserve_n_impl: failed to allocate Vulkan_Host buffer of size %d\n", int64(compute*1048576))
+		fmt.Fprintln(os.Stderr, "graph_reserve: failed to allocate compute buffers")
+		return false
+	}
+	fmt.Fprintf(os.Stderr, "llama_kv_cache:    Vulkan0 KV buffer size = %.2f MiB\n", kv)
+	fmt.Fprintf(os.Stderr, "sched_reserve:    Vulkan0 compute buffer size = %.2f MiB\n", compute)
+	return true
+}
+
+// mustRead returns a file's contents as a string.
+func mustRead(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }

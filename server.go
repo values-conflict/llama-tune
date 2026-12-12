@@ -90,7 +90,7 @@ func (p *serverProc) stop() {
 // each workload depth over the OpenAI-compatible API. Depths whose repeats
 // all completed are returned even when a later depth fails; a cancelled ctx
 // is returned as ctx.Err().
-func runTier2(ctx context.Context, cand *Candidate, resolved map[string]string, wl Workload, modelPath, llamaBin, runDir string) ([]DepthResult, error) {
+func runTier2(ctx context.Context, cand *Candidate, resolved map[string]string, wl Workload, modelPath, llamaBin, runDir string, warm *gpuWarm) ([]DepthResult, error) {
 	if resolved == nil {
 		return nil, fmt.Errorf("broken inherit chain")
 	}
@@ -148,11 +148,37 @@ func runTier2(ctx context.Context, cand *Candidate, resolved map[string]string, 
 		}
 	}
 
+	// let the GPU spend its boost allowance on throwaway prefills, so every
+	// measured row runs in the sustained state (see warm.go)
+	warm.run(ctx, cand.Name, func(stop context.Context) error {
+		depth := 1024
+		if len(wl.Depths) > 0 && wl.Depths[0] < depth {
+			depth = wl.Depths[0]
+		}
+		// the request in flight finishes (stop only ends the loop): cutting
+		// a prefill short would leave the slot half-filled for the next one
+		for k := 0; stop.Err() == nil; k++ {
+			if _, err := completion(ctx, url, makePrompt(depth, 1000+k, 0), 4, requestTimeout(depth)); err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				return err
+			}
+		}
+		return nil
+	})
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
 	var out []DepthResult
 	for i, depth := range wl.Depths {
 		reps := make([]DepthResult, 0, wl.Repeats)
 		for r := 0; r < wl.Repeats; r++ {
+			smp := startGPUSampler()
 			d, err := completion(ctx, url, makePrompt(depth, i, r), wl.Gen, requestTimeout(depth))
+			g := smp.stop()
+			d.GPUMHz, d.GPUTempC = g.MHz, g.TempC
 			if err != nil {
 				// keep the depths measured so far; one bad depth should not
 				// discard the whole candidate
@@ -184,7 +210,7 @@ func runTier2(ctx context.Context, cand *Candidate, resolved map[string]string, 
 func aggregateRepeats(rs []DepthResult) DepthResult {
 	var out DepthResult
 	var pp, tg float64
-	var promptN, n int
+	var promptN, mhz, temp, nMHz, nTemp, n int
 	for _, r := range rs {
 		if !rowValid(r) {
 			continue
@@ -195,6 +221,14 @@ func aggregateRepeats(rs []DepthResult) DepthResult {
 		promptN += r.PromptN
 		out.DraftN += r.DraftN
 		out.DraftAcc += r.DraftAcc
+		if r.GPUMHz > 0 {
+			mhz += r.GPUMHz
+			nMHz++
+		}
+		if r.GPUTempC > 0 {
+			temp += r.GPUTempC
+			nTemp++
+		}
 		out.At = r.At
 		out.Depth = r.Depth
 	}
@@ -204,6 +238,12 @@ func aggregateRepeats(rs []DepthResult) DepthResult {
 	out.PP = pp / float64(n)
 	out.TG = tg / float64(n)
 	out.PromptN = (promptN + n/2) / n
+	if nMHz > 0 {
+		out.GPUMHz = (mhz + nMHz/2) / nMHz
+	}
+	if nTemp > 0 {
+		out.GPUTempC = (temp + nTemp/2) / nTemp
+	}
 	if n > 1 {
 		out.Repeats = n
 	}

@@ -9,19 +9,22 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
 // DepthResult is one measurement at a given context depth.
 type DepthResult struct {
-	Depth    int     `json:"depth"`             // requested context depth
-	PromptN  int     `json:"prompt_n"`          // actual prompt tokens processed
-	PP       float64 `json:"pp_tps"`            // prompt processing t/s
-	TG       float64 `json:"tg_tps"`            // generation t/s
-	DraftN   int     `json:"draft_n"`           // speculative tokens drafted (0 = no spec)
-	DraftAcc int     `json:"draft_accepted"`    // speculative tokens accepted
-	Repeats  int     `json:"repeats,omitempty"` // >1: pp/tg are the mean of this many requests
-	At       string  `json:"measured_at"`       // RFC3339; rows resumed from a prior run keep the old stamp
+	Depth    int     `json:"depth"`                // requested context depth
+	PromptN  int     `json:"prompt_n"`             // actual prompt tokens processed
+	PP       float64 `json:"pp_tps"`               // prompt processing t/s
+	TG       float64 `json:"tg_tps"`               // generation t/s
+	DraftN   int     `json:"draft_n"`              // speculative tokens drafted (0 = no spec)
+	DraftAcc int     `json:"draft_accepted"`       // speculative tokens accepted
+	Repeats  int     `json:"repeats,omitempty"`    // >1: pp/tg are the mean of this many requests
+	GPUMHz   int     `json:"gpu_mhz,omitempty"`    // shader clock when the request finished (amdgpu; absent elsewhere)
+	GPUTempC int     `json:"gpu_temp_c,omitempty"` // edge temperature then
+	At       string  `json:"measured_at"`          // RFC3339; rows resumed from a prior run keep the old stamp
 }
 
 func (d DepthResult) acceptRate() float64 {
@@ -43,6 +46,9 @@ type CandidateResult struct {
 	// (runs written before this existed have none and are trusted).
 	T1Key string `json:"tier1_key,omitempty"`
 	T2Key string `json:"tier2_key,omitempty"`
+	// ScreenNote says why a candidate was not measured at the deepest depths
+	// (-screen): what it was predicted to reach there, and the best's.
+	ScreenNote string `json:"screen_note,omitempty"`
 }
 
 type RunManifest struct {
@@ -244,7 +250,7 @@ func (cr *CandidateResult) dropStale(t1Key, t2Key string) []string {
 		msgs = append(msgs, "tier1: flags or workload changed since it was measured, re-measuring")
 	}
 	if cr.T2Key != "" && cr.T2Key != t2Key {
-		cr.T2, cr.T2Skip, cr.T2Key = nil, "", ""
+		cr.T2, cr.T2Skip, cr.T2Key, cr.ScreenNote = nil, "", "", ""
 		cr.Errors = withoutPrefix(cr.Errors, "tier2:")
 		msgs = append(msgs, "tier2: flags or workload changed since it was measured, re-measuring")
 	}
@@ -298,7 +304,7 @@ func depthLabel(d int) string {
 
 func (m *RunManifest) tsv() string {
 	var b strings.Builder
-	b.WriteString("phase\tcandidate\tdepth\tprompt_n\tpp_tps\ttg_tps\tdraft_acc\n")
+	b.WriteString("phase\tcandidate\tdepth\tprompt_n\tpp_tps\ttg_tps\tdraft_acc\tgpu_mhz\tgpu_temp_c\n")
 	for _, c := range m.Candidates {
 		for _, phase := range []struct {
 			name string
@@ -309,8 +315,8 @@ func (m *RunManifest) tsv() string {
 				if d.acceptRate() >= 0 {
 					acc = fmt.Sprintf("%.3f", d.acceptRate())
 				}
-				b.WriteString(fmt.Sprintf("%s\t%s\t%d\t%d\t%s\t%s\t%s\n",
-					phase.name, c.Name, d.Depth, d.PromptN, f3(d.PP), f3(d.TG), acc))
+				b.WriteString(fmt.Sprintf("%s\t%s\t%d\t%d\t%s\t%s\t%s\t%s\t%s\n",
+					phase.name, c.Name, d.Depth, d.PromptN, f3(d.PP), f3(d.TG), acc, blankZero(d.GPUMHz), blankZero(d.GPUTempC)))
 			}
 		}
 	}
@@ -353,6 +359,8 @@ func (m *RunManifest) markdown() string {
 		}
 	}
 	sort.Ints(depths)
+	clockRows := clockOutliers(m)
+	clockRows1 := phaseClockOutliers(m, func(c *CandidateResult) []DepthResult { return c.T1 })
 
 	for _, ph := range []struct {
 		name string
@@ -403,6 +411,15 @@ func (m *RunManifest) markdown() string {
 			if c.T2Skip != "" && ph.name == "tier2 (live server)" {
 				notes = append(notes, fmt.Sprintf("- %s: %s", c.Name, c.T2Skip))
 			}
+			if c.ScreenNote != "" && ph.name == "tier2 (live server)" {
+				notes = append(notes, fmt.Sprintf("- %s: %s", c.Name, c.ScreenNote))
+			}
+			if rows := clockRows[c.Name]; len(rows) > 0 && ph.name == "tier2 (live server)" {
+				notes = append(notes, fmt.Sprintf("- %s: %s", c.Name, clockNote(rows)))
+			}
+			if rows := clockRows1[c.Name]; len(rows) > 0 && ph.name == "tier1 (llama-bench)" {
+				notes = append(notes, fmt.Sprintf("- %s: %s", c.Name, clockNote(rows)))
+			}
 			// each error appears only in the section of the phase that made it
 			for _, e := range c.Errors {
 				switch {
@@ -422,4 +439,135 @@ func (m *RunManifest) markdown() string {
 	}
 	b.WriteString("(each cell: tg t/s (pp t/s), acc = draft acceptance rate)\n")
 	return b.String()
+}
+
+// blankZero renders an int, or nothing for 0 (a value that was not recorded).
+func blankZero(n int) string {
+	if n == 0 {
+		return ""
+	}
+	return strconv.Itoa(n)
+}
+
+// A row measured at a shader clock far from the other candidates' at the same
+// depth was measured in a different power state (the firmware's boost
+// allowance, see the README and warm.go), so its tg is not comparable with
+// theirs.  -gpu-warm is what keeps this list empty; it is the check that says
+// whether it did.  The comparison is per depth because the sustained clock
+// itself creeps up with depth (1627 MHz at 1k to 1862 at 65k on Inkling-2,
+// the same for every candidate), which a median over the whole run would
+// have flagged as a boost.
+const clockTolerance = 0.10
+
+// minClockPeers is how many candidates must have a clock at a depth before
+// there is a norm to compare against.
+const minClockPeers = 3
+
+// clockOutlier is one tier-2 row measured at a clock outside the tolerance,
+// with the median of the candidates measured at its depth.
+type clockOutlier struct {
+	Depth, MHz, Median int
+}
+
+// clockOutliers returns, per candidate, its rows more than clockTolerance
+// away from the median clock of every candidate at the same depth.  A depth
+// with fewer than minClockPeers clocks has no norm and says nothing.
+func clockOutliers(m *RunManifest) map[string][]clockOutlier {
+	return phaseClockOutliers(m, func(c *CandidateResult) []DepthResult { return c.T2 })
+}
+
+// phaseClockOutliers is clockOutliers for one phase's rows: tier 1 and tier 2
+// are compared only with themselves, since llama-bench and the server load
+// the GPU differently and settle at different clocks.
+func phaseClockOutliers(m *RunManifest, pick func(*CandidateResult) []DepthResult) map[string][]clockOutlier {
+	byDepth := map[int][]int{}
+	for i := range m.Candidates {
+		for _, d := range pick(&m.Candidates[i]) {
+			if d.GPUMHz > 0 {
+				byDepth[d.Depth] = append(byDepth[d.Depth], d.GPUMHz)
+			}
+		}
+	}
+	median := map[int]int{}
+	for depth, mhz := range byDepth {
+		if len(mhz) < minClockPeers {
+			continue
+		}
+		sort.Ints(mhz)
+		med := mhz[len(mhz)/2]
+		if len(mhz)%2 == 0 {
+			med = (mhz[len(mhz)/2-1] + mhz[len(mhz)/2]) / 2
+		}
+		median[depth] = med
+	}
+	var out map[string][]clockOutlier
+	for i := range m.Candidates {
+		c := &m.Candidates[i]
+		for _, d := range pick(c) {
+			med, ok := median[d.Depth]
+			if !ok || d.GPUMHz == 0 {
+				continue
+			}
+			if off := float64(d.GPUMHz-med) / float64(med); off > clockTolerance || off < -clockTolerance {
+				if out == nil {
+					out = map[string][]clockOutlier{}
+				}
+				out[c.Name] = append(out[c.Name], clockOutlier{d.Depth, d.GPUMHz, med})
+			}
+		}
+	}
+	return out
+}
+
+// clockNote describes one candidate's outlier rows.
+func clockNote(rows []clockOutlier) string {
+	var depths []string
+	lo, hi := rows[0], rows[0]
+	pct := func(r clockOutlier) float64 { return 100 * float64(r.MHz-r.Median) / float64(r.Median) }
+	for _, r := range rows {
+		depths = append(depths, depthLabel(r.Depth))
+		if r.MHz < lo.MHz {
+			lo = r
+		}
+		if r.MHz > hi.MHz {
+			hi = r
+		}
+	}
+	mhz, off := fmt.Sprintf("%d MHz", lo.MHz), fmt.Sprintf("%+.0f%%", pct(lo))
+	if hi.MHz != lo.MHz {
+		mhz = fmt.Sprintf("%d-%d MHz", lo.MHz, hi.MHz)
+		off = fmt.Sprintf("%+.0f%% to %+.0f%%", pct(lo), pct(hi))
+	}
+	return fmt.Sprintf("%s measured at %s, %s from the other candidates at the same depth: a different power state (a firmware boost, or a throttle; see -gpu-warm), so its tg may not compare with theirs",
+		strings.Join(depths, ", "), mhz, off)
+}
+
+// clockWarning is the one-line version for the end of a run (one per phase
+// that has outliers), or "".
+func clockWarning(m *RunManifest) string {
+	var lines []string
+	if w := phaseClockWarning(m, "tier-1", func(c *CandidateResult) []DepthResult { return c.T1 }); w != "" {
+		lines = append(lines, w)
+	}
+	if w := phaseClockWarning(m, "tier-2", func(c *CandidateResult) []DepthResult { return c.T2 }); w != "" {
+		lines = append(lines, w)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func phaseClockWarning(m *RunManifest, phase string, pick func(*CandidateResult) []DepthResult) string {
+	by := phaseClockOutliers(m, pick)
+	if len(by) == 0 {
+		return ""
+	}
+	rows := 0
+	var names []string
+	for _, c := range m.Candidates {
+		if r := by[c.Name]; len(r) > 0 {
+			rows += len(r)
+			names = append(names, c.Name)
+		}
+	}
+	return fmt.Sprintf("warning: %d %s row(s) (%s) were measured at a shader clock more than %.0f%% from the other candidates at the same depth, so their tg may not compare with the rest; see the notes under the %s table, and the README on the GPU's power budget (-gpu-warm)",
+		rows, phase, strings.Join(names, ", "), 100*clockTolerance, phase)
 }
