@@ -328,6 +328,7 @@ func cmdRun(args []string) error {
 		ConfigText: cfg.ConfigText,
 		LlamaBin:   *llamaBin,
 		ModelInfo:  modelInfo,
+		Hardware:   captureHardware(),
 	}
 
 	// Ctrl-C / SIGTERM stop the current bench or server cleanly, keep what
@@ -354,6 +355,12 @@ func cmdRun(args []string) error {
 			if manifest.Hostname == "" {
 				manifest.Hostname = p.Hostname
 			}
+			if !sameMachine(p.Hardware, manifest.Hardware) {
+				fmt.Printf("warning: %s was measured on different hardware (%s) than this machine (%s); its rows and the new ones are kept together, so compare them with care\n",
+					*dir, p.Hardware.Summary(), manifest.Hardware.Summary())
+			} else if manifest.Hardware != nil && p.Hardware != nil {
+				manifest.Hardware.Power = p.Hardware.Power // not re-measured on a resume that never saw a drop
+			}
 			fmt.Printf("resuming: %d candidate(s) already in %s\n", len(p.Candidates), *dir)
 		case errors.Is(err, os.ErrNotExist):
 			// a fresh directory
@@ -371,6 +378,15 @@ func cmdRun(args []string) error {
 		warm:   &gpuWarm{Max: warmMax},
 		screen: *screen, promote: *promote, margin: *promoteMargin,
 	}
+	// what an earlier sweep learned about this machine's power budget, and
+	// whatever this one learns goes back, even if it is interrupted
+	if ms := readMachine(manifest.Hardware.Key()); ms != nil {
+		if sw.warm.useState(ms.Power); sw.warm.fromState != nil {
+			p := ms.Power
+			fmt.Printf("GPU warm-up: this machine settled at %.0f W on %s (state file); stopping there instead of waiting for a drop\n", p.SustainedW, strings.SplitN(p.Seen, "T", 2)[0])
+		}
+	}
+	defer sw.persistMachine()
 	onlySet, skipSet := nameSet(*only), nameSet(*skip)
 	if sw.screen > 0 && doT2 {
 		var wanted []*Candidate
@@ -415,7 +431,7 @@ func cmdRun(args []string) error {
 		manifest.GPUInfo = sw.meta.GPUInfo
 		manifest.Backends = sw.meta.Backends
 	}
-	if err := writeRun(*dir, manifest); err != nil {
+	if err := sw.write(); err != nil {
 		return err
 	}
 	if ctx.Err() != nil {
@@ -478,7 +494,7 @@ func (s *sweep) candidate(cand *Candidate, t2Max int, withT1 bool) error {
 
 	// rows measured under other flags must not be kept under these
 	t1Key := phaseKey("t1", flags, cfg.T1.PP, cfg.T1.Gen, cfg.T1.Repeats)
-	t2Key := phaseKey("t2", flags, cfg.T2.Gen, cfg.T2.Repeats, cfg.T2.Warmup)
+	t2Key := phaseKey("t2", flags, cfg.T2.Gen, cfg.T2.Repeats, cfg.T2.Warmup, cfg.T2.task(), promptVersion)
 	for _, msg := range cr.dropStale(t1Key, t2Key) {
 		fmt.Printf("  %s\n", msg)
 	}
@@ -589,7 +605,7 @@ func (s *sweep) deepen(cands []*Candidate) error {
 			cr.ScreenNote = r.Notes[c.Name]
 		}
 	}
-	if err := writeRun(s.dir, s.manifest); err != nil {
+	if err := s.write(); err != nil {
 		return err
 	}
 	for _, c := range cands {
@@ -617,6 +633,36 @@ func (s *sweep) deepen(cands []*Candidate) error {
 func (s *sweep) save(cr *CandidateResult) error {
 	cr.Errors = dedupStrings(cr.Errors)
 	replaceCandidate(s.manifest, cr)
+	return s.write()
+}
+
+// persistMachine records this machine in the state file, with the power
+// budget the warm-up measured or an end to the one on file if it proved wrong.
+func (s *sweep) persistMachine() {
+	hw := s.manifest.Hardware
+	if hw == nil {
+		return
+	}
+	err := updateMachine(hw, func(ms *machineState) {
+		switch {
+		case s.warm != nil && s.warm.Observed != nil:
+			p := *s.warm.Observed
+			ms.Power = &p
+		case s.warm != nil && s.warm.Stale:
+			ms.Power = nil
+		}
+	})
+	if err != nil {
+		fmt.Printf("note: could not save the machine's state: %v\n", err)
+	}
+}
+
+// write saves the manifest with the power budget the warm-up has learned so
+// far, so an interrupted run still says what it measured on.
+func (s *sweep) write() error {
+	if h := s.manifest.Hardware; h != nil {
+		h.Power = s.warm.budget(h.Power)
+	}
 	return writeRun(s.dir, s.manifest)
 }
 

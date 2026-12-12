@@ -146,29 +146,6 @@ func TestGuardOrphan(t *testing.T) {
 	}
 }
 
-func TestMakePromptIsUniquePerDepthAndRepeat(t *testing.T) {
-	seen := map[string]bool{}
-	for which := 0; which < 3; which++ {
-		for rep := 0; rep < 3; rep++ {
-			p := makePrompt(4096, which, rep)
-			if seen[p] {
-				t.Errorf("prompt (%d,%d) repeats an earlier one", which, rep)
-			}
-			seen[p] = true
-		}
-	}
-	if p := makePrompt(4096, 0, 0); !strings.HasPrefix(p, "Benchmark sample 1-1. ") {
-		t.Errorf("prefix: %.40s", p)
-	}
-	// ~4.6 chars per token
-	if n := len(makePrompt(10000, 0, 0)); n < 44000 || n > 48000 {
-		t.Errorf("a 10000 token prompt is %d chars", n)
-	}
-	if len(makePrompt(0, 0, 0)) == 0 {
-		t.Error("a zero depth still yields a prompt")
-	}
-}
-
 func TestRequestTimeout(t *testing.T) {
 	if requestTimeout(0) != 30*time.Minute {
 		t.Errorf("floor = %v", requestTimeout(0))

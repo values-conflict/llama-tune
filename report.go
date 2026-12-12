@@ -59,6 +59,7 @@ type RunManifest struct {
 	ModelPath  string            `json:"model_path,omitempty"`
 	Build      string            `json:"build,omitempty"` // llama.cpp "build: N (commit)"
 	GPUInfo    string            `json:"gpu_info,omitempty"`
+	Hardware   *Hardware         `json:"hardware,omitempty"`
 	Backends   string            `json:"backends,omitempty"`
 	ConfigFile string            `json:"config_file"`
 	ConfigText string            `json:"config_text"`
@@ -335,6 +336,9 @@ func (m *RunManifest) markdown() string {
 	}
 	if m.GPUInfo != "" {
 		b.WriteString(fmt.Sprintf("- gpu: %s\n", m.GPUInfo))
+	}
+	for _, l := range m.Hardware.Lines() {
+		b.WriteString("- " + l + "\n")
 	}
 	if m.ModelInfo != nil {
 		mi := m.ModelInfo

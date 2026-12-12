@@ -30,6 +30,11 @@ func cmdCompare(args []string) error {
 	if a.Model != b.Model {
 		fmt.Println("warning: runs use different models")
 	}
+	if !sameMachine(a.Hardware, b.Hardware) {
+		fmt.Printf("warning: runs were measured on different hardware (A: %s; B: %s)\n", a.Hardware.Summary(), b.Hardware.Summary())
+	} else if powerDiffers(a.Hardware, b.Hardware) {
+		fmt.Printf("warning: the runs saw different sustained power (A: %.0f W, B: %.0f W), so their tg may not compare\n", a.Hardware.Power.SustainedW, b.Hardware.Power.SustainedW)
+	}
 
 	for _, ph := range []struct {
 		name string

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -41,6 +42,7 @@ const warmAuto = 8 * time.Minute
 // whether the GPU has left its boost and settled.
 type settler struct {
 	win     []float64
+	all     []float64 // every reading, for working out the peak and the boost afterwards
 	n       int
 	peak    float64
 	learned float64 // where an earlier warm-up settled, 0 when unknown
@@ -59,6 +61,7 @@ func (s *settler) add(w float64) bool {
 	if w > s.peak {
 		s.peak = w
 	}
+	s.all = append(s.all, w)
 	s.win = append(s.win, w)
 	if len(s.win) > s.n {
 		s.win = s.win[1:]
@@ -102,11 +105,74 @@ func (s *settler) level() float64 {
 	return sum / float64(len(s.win))
 }
 
+// tenthW rounds to 0.1 W: a budget is kept in files people read.
+func tenthW(w float64) float64 { return math.Round(w*10) / 10 }
+
+// peakAndBoost reads a whole power trace after the fact: the peak, and how long
+// the power stayed up near it (from first within 10% of it to first below 80%
+// of it).  Zero boost means the power never fell.
+func peakAndBoost(ws []float64, poll time.Duration) (peak float64, boost time.Duration) {
+	for _, w := range ws {
+		if w > peak {
+			peak = w
+		}
+	}
+	start := -1
+	for i, w := range ws {
+		if w >= 0.9*peak {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return peak, 0
+	}
+	for i := start; i < len(ws); i++ {
+		if ws[i] < 0.8*peak {
+			return peak, time.Duration(i-start) * poll
+		}
+	}
+	return peak, 0
+}
+
 // gpuWarm is a sweep's warm-up policy and what it has learned so far.  A nil
 // *gpuWarm is a no-op, so callers need no checks.
 type gpuWarm struct {
 	Max     time.Duration // cap per warm-up
 	learned float64       // sustained power seen by an earlier warm-up (W)
+
+	// what is known about the machine's power budget (see hardware.go):
+	fromState  *PowerBudget // loaded from the state file at the start
+	stateLevel bool         // learned is still the state file's number, not one measured this run
+	Observed   *PowerBudget // measured this run, only when the power was seen falling from a peak
+	Stale      bool         // the state file's level was wrong: the power never settled at it
+}
+
+// budget is the power budget to record for the run: what was measured, else
+// what the state file said (unless it proved wrong), else prev.
+func (w *gpuWarm) budget(prev *PowerBudget) *PowerBudget {
+	switch {
+	case w == nil:
+		return prev
+	case w.Observed != nil:
+		b := *w.Observed
+		return &b
+	case w.fromState != nil && !w.Stale:
+		b := *w.fromState
+		b.From = "state file"
+		return &b
+	}
+	return prev
+}
+
+// useState seeds the warm-up with the sustained level an earlier process
+// measured on this machine, so it can stop at that level instead of waiting
+// to see a drop.
+func (w *gpuWarm) useState(p *PowerBudget) {
+	if w == nil || w.Max <= 0 || p == nil || p.SustainedW <= 0 {
+		return
+	}
+	w.learned, w.stateLevel, w.fromState = p.SustainedW, true, p
 }
 
 // parseWarm reads -gpu-warm: "auto" (on where the GPU reports power, off
@@ -142,6 +208,7 @@ func (w *gpuWarm) run(ctx context.Context, name string, load func(stop context.C
 	done := make(chan error, 1)
 	go func() { done <- load(stop) }()
 
+	usedState := w.stateLevel
 	s := newSettler(w.learned)
 	start := time.Now()
 	tick := time.NewTicker(gpuPoll)
@@ -185,6 +252,13 @@ loop:
 	switch why {
 	case "settled":
 		w.learned = s.level()
+		w.stateLevel = false
+		// only a trace that fell from a peak says anything about the boost; one
+		// that was already flat at the level an earlier run found adds nothing
+		if peak, boost := peakAndBoost(s.all, gpuPoll); boost > 0 && w.learned <= 0.8*peak {
+			w.Observed = &PowerBudget{PeakW: tenthW(peak), SustainedW: tenthW(w.learned), BoostSeconds: int(boost.Round(time.Second) / time.Second),
+				Seen: time.Now().UTC().Format(time.RFC3339), From: "measured"}
+		}
 		fmt.Printf("  [%s] GPU warm-up: peak %.0f W, settled at %.0f W after %s\n", name, s.peak, w.learned, took)
 	case "capped":
 		// no drop in the time allowed: no boost here, or a longer one than
@@ -192,6 +266,12 @@ loop:
 		if l := s.level(); l > 0 {
 			w.learned = l
 		}
+		if usedState {
+			// the level on file never showed up: the machine's budget has changed
+			w.Stale = true
+			fmt.Printf("  [%s] GPU warm-up: the sustained level on file (%.0f W) was not reached; discarding it\n", name, w.fromState.SustainedW)
+		}
+		w.stateLevel = false
 		fmt.Printf("  [%s] GPU warm-up: still at %.0f W after %s (peak %.0f W), no drop seen; stopping there\n",
 			name, s.level(), took, s.peak)
 	case "load ended":

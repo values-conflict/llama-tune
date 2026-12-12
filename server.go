@@ -148,6 +148,8 @@ func runTier2(ctx context.Context, cand *Candidate, resolved map[string]string, 
 		}
 	}
 
+	sizer := newPromptSizer(ctx, url, wl.task())
+
 	// let the GPU spend its boost allowance on throwaway prefills, so every
 	// measured row runs in the sustained state (see warm.go)
 	warm.run(ctx, cand.Name, func(stop context.Context) error {
@@ -158,7 +160,7 @@ func runTier2(ctx context.Context, cand *Candidate, resolved map[string]string, 
 		// the request in flight finishes (stop only ends the loop): cutting
 		// a prefill short would leave the slot half-filled for the next one
 		for k := 0; stop.Err() == nil; k++ {
-			if _, err := completion(ctx, url, makePrompt(depth, 1000+k, 0), 4, requestTimeout(depth)); err != nil {
+			if _, err := completion(ctx, url, sizer.prompt(ctx, depth, warmRepeat+k), 4, requestTimeout(depth)); err != nil {
 				if ctx.Err() != nil {
 					return nil
 				}
@@ -172,11 +174,11 @@ func runTier2(ctx context.Context, cand *Candidate, resolved map[string]string, 
 	}
 
 	var out []DepthResult
-	for i, depth := range wl.Depths {
+	for _, depth := range wl.Depths {
 		reps := make([]DepthResult, 0, wl.Repeats)
 		for r := 0; r < wl.Repeats; r++ {
 			smp := startGPUSampler()
-			d, err := completion(ctx, url, makePrompt(depth, i, r), wl.Gen, requestTimeout(depth))
+			d, err := completion(ctx, url, sizer.prompt(ctx, depth, r), wl.Gen, requestTimeout(depth))
 			g := smp.stop()
 			d.GPUMHz, d.GPUTempC = g.MHz, g.TempC
 			if err != nil {
@@ -315,23 +317,6 @@ func completion(ctx context.Context, url, prompt string, maxTokens int, timeout 
 		d.PromptN = cr.Usage.PromptTokens
 	}
 	return d, nil
-}
-
-// makePrompt builds a deterministic ~depth-token prompt that is unique per
-// (depth, repeat) so the server prompt cache never serves a repeat.
-func makePrompt(depth, which, repeat int) string {
-	base := "The quick brown fox jumps over the lazy dog near the riverbank while the farmer counts the remaining grain in the barn and the children watch the smoke rise from the evening fire. "
-	// roughly 4.6 chars per token
-	n := int(float64(depth) * 4.6 / float64(len(base)))
-	if n < 1 {
-		n = 1
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "Benchmark sample %d-%d. ", which+1, repeat+1)
-	for i := 0; i < n; i++ {
-		b.WriteString(base)
-	}
-	return b.String()
 }
 
 // waitHealthy polls url until it answers 200. It fails fast when the

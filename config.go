@@ -10,10 +10,19 @@ import (
 
 // Workload controls the tier-2 (live server) benchmark requests.
 type Workload struct {
-	Depths  []int // prompt sizes to benchmark (tokens)
-	Gen     int   // tokens to generate per measurement
-	Repeats int   // independent prompt variants per depth
-	Warmup  bool  // throwaway request before measuring
+	Depths  []int  // prompt sizes to benchmark (tokens)
+	Gen     int    // tokens to generate per measurement
+	Repeats int    // independent prompt variants per depth
+	Warmup  bool   // throwaway request before measuring
+	Task    string // what the prompt asks for: continue (default) or copy; see promptgen.go
+}
+
+// task is the prompt task with the default filled in.
+func (w Workload) task() string {
+	if w.Task == "" {
+		return taskContinue
+	}
+	return w.Task
 }
 
 // Tier1 controls the llama-bench (no server) phase.
@@ -142,7 +151,7 @@ func parseConfigString(raw string) (*Config, error) {
 		ConfigText:  string(raw),
 	}
 	cfg.T1 = Tier1{Enabled: true, PP: 4096, Gen: 64, Repeats: 2}
-	cfg.T2 = Workload{Gen: 64, Repeats: 1, Warmup: true}
+	cfg.T2 = Workload{Gen: 256, Repeats: 1, Warmup: true}
 
 	var cur *Candidate
 	var candPtrs []*Candidate
@@ -197,6 +206,11 @@ func parseConfigString(raw string) (*Config, error) {
 				if e == nil {
 					cfg.T2.Warmup = b
 				}
+			case "task":
+				if !validTask(val) {
+					err = fmt.Errorf("task must be %s or %s, not %q", taskContinue, taskCopy, val)
+				}
+				cfg.T2.Task = val
 			default:
 				return nil, fmt.Errorf("line %d: unknown workload key %q", lineno+1, key)
 			}

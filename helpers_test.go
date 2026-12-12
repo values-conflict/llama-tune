@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -141,9 +142,11 @@ func TestMain(m *testing.M) {
 	if os.Getenv("LLAMA_TUNE_FAKE") == "1" {
 		os.Exit(fakeLlama(os.Args[1:]))
 	}
-	healthPoll = 50 * time.Millisecond // fake servers come up in milliseconds
-	stallPoll = 20 * time.Millisecond  // the default stall limit is 30m+, so this cannot misfire
-	gpuSysRoot = "/nonexistent"        // never read the dev machine real GPU; tests opt in with a fixture
+	healthPoll = 50 * time.Millisecond                          // fake servers come up in milliseconds
+	stallPoll = 20 * time.Millisecond                           // the default stall limit is 30m+, so this cannot misfire
+	gpuSysRoot = "/nonexistent"                                 // never read the dev machine real GPU; tests opt in with a fixture
+	procCpuinfo, procOSRelease = "/nonexistent", "/nonexistent" // nor its CPU, kernel, or ~/.cache
+	stateDir = func() string { return "" }                      // tests that want persistence point it at a temp dir
 	gpuPoll = 10 * time.Millisecond
 	benchPoll = 10 * time.Millisecond
 	os.Exit(m.Run())
@@ -282,21 +285,49 @@ func fakeLlama(args []string) int {
 			return 1
 		}
 		threads, _ := strconv.Atoi(argAfter(args, "--threads"))
+		var fakeMu sync.Mutex
+		fakeDepths := map[int]int{}
 		mux := http.NewServeMux()
 		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") })
+		mux.HandleFunc("/tokenize", func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Content string `json:"content"`
+			}
+			json.NewDecoder(r.Body).Decode(&req)
+			// two characters a token, so a prompt of depth d is sized to d tokens
+			json.NewEncoder(w).Encode(map[string]any{"tokens": make([]int, len(req.Content)/2)})
+		})
 		mux.HandleFunc("/v1/completions", func(w http.ResponseWriter, r *http.Request) {
 			var req struct {
 				Prompt    string `json:"prompt"`
 				MaxTokens int    `json:"max_tokens"`
 			}
 			json.NewDecoder(r.Body).Decode(&req)
-			// "Benchmark sample <depth index+1>-<repeat+1>." identifies the request
-			var idx, rep int
-			if _, err := fmt.Sscanf(req.Prompt, "Benchmark sample %d-%d.", &idx, &rep); err != nil {
-				idx, rep = 0, 1 // warmup
-			} else if os.Getenv("FAKE_HANG") == "1" {
-				fakeLogf("hang")
-				select {}
+			// the file starts "// sample <depth>-<repeat+1>"; a depth's index is the
+			// order the depths first arrive in, and the warm-up repeats (1001...)
+			// count up from 1000 so they never collide with one
+			var depth, rep, idx int
+			if _, err := fmt.Sscanf(req.Prompt, "// sample %d-%d", &depth, &rep); err != nil {
+				depth, rep = 0, 1 // the server's own warmup request
+			}
+			switch {
+			case rep > warmRepeat:
+				idx = rep - 1
+			case depth == 0:
+				idx = 0
+			default:
+				fakeMu.Lock()
+				if i, ok := fakeDepths[depth]; ok {
+					idx = i
+				} else {
+					idx = len(fakeDepths)
+					fakeDepths[depth] = idx
+				}
+				fakeMu.Unlock()
+				if os.Getenv("FAKE_HANG") == "1" {
+					fakeLogf("hang")
+					select {}
+				}
 			}
 			fakeLogf("completion depth-index=%d repeat=%d", idx, rep-1)
 			tg := float64(10 * rep) // repeat 0 -> 10, repeat 1 -> 20

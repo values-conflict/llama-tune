@@ -46,9 +46,13 @@ sustained state:
     [baseline] GPU warm-up: peak 52 W, settled at 29 W after 4m26s
 
 Once a warm-up has shown where the machine settles, later ones stop as soon
-as the power is steady there.  Hardware with no boost never drops, so its
-first warm-up runs to the cap (`warm-up: still at 45 W ... no drop seen`)
-and the rest stop quickly.  Every measured row then runs in the state a long
+as the power is steady there, and the level is kept between runs (below), so
+even the first warm-up of a sweep started on a warm machine ends at once.
+Without that, a sweep that starts while the GPU is already at the sustained
+level (the one before it just ended) has no drop to wait for and runs to the
+cap: 8 minutes in a measured back-to-back pair.  Hardware with no boost never
+drops either, so its first warm-up runs to the cap (`warm-up: still at 45 W
+... no drop seen`) and the rest stop quickly.  Every measured row then runs in the state a long
 prefill or an agent session actually gets, which is the state worth tuning
 for.
 
@@ -76,6 +80,35 @@ A deep sweep that takes hours does not notice; a short one does (half of a
 Qwen3.8-27B decode is memory-bound and barely notices any of this (5.2 t/s
 at 2277 MHz, 5.15 at 1729), so a dense model sweep can use `-gpu-warm off`.
 MoE models like Inkling-2 are the ones that need it.
+
+**What a run records about the machine.**  A result is only comparable with
+another from the same machine in the same power state, and the numbers alone
+do not say which.  So `run.json` carries a `hardware` block, and the report
+prints it:
+
+    - hardware: AMD Ryzen AI 9 HX 370 w/ Radeon 890M, 24 logical CPUs, 30.5 GiB, kernel 6.12.107+deb13-amd64
+    - gpu device: amdgpu 1002:150e (rev c1), 0.5 GiB VRAM + 29.0 GiB GTT, shader clock 600-2900 MHz, perf level auto
+    - power budget: boost to 51 W for about 3m56s, then 29 W sustained (measured)
+
+The budget is what the warm-up saw: the peak, where the power settled, and
+about how long the peak lasted.  `compare` warns when two runs came from
+different hardware or saw sustained power more than 12% apart, and resuming a
+run on another machine warns too (its old rows and the new ones stay together).
+
+**The state file.**  Each machine's budget is kept between runs in
+`<user cache dir>/llama-tune/state.json` (`~/.cache/llama-tune/` on Linux;
+`LLAMA_TUNE_STATE` points it elsewhere), one entry per machine with its
+hardware and budget.  A machine is its CPU model and its GPU's PCI ids,
+revision and subsystem (the same chip in another board is another machine);
+memory and kernel are not part of it, so upgrading either does not forget the
+budget.  An entry is written only when a warm-up watched the power fall from a
+peak: a flat trace proves nothing, since it could be a boost plateau, and
+keeping that would teach the next sweep to measure inside the boost.  An entry
+is replaced each time a warm-up sees the fall again and dropped when the stored
+level never shows up (the machine's budget changed, say a different power mode
+in the BIOS), and the run says so.  It is only a cache: if it cannot be read or
+written `run` prints a note and carries on as if it were empty, and deleting it
+costs one slow warm-up.
 
 Not covered: within the sustained state decode runs ~100 MHz below prefill,
 so the clock wobbles ~5% between phases of one request.  Pinning the clock
@@ -175,11 +208,11 @@ Two phases, per candidate:
 - tier2 (live server): starts llama-server with the candidate's full flag
   set (this is where spec decoding, jinja, prompt cache, etc. are tested),
   waits for /health, sends a warmup request (shader compilation), then one
-  request per depth: a synthetic prompt of ~depth tokens, generating
-  `gen` tokens. Reads back the server's own `timings`
+  request per depth: a generated source file of ~depth tokens (see
+  "The tier-2 prompt"), generating `gen` tokens. Reads back the server's own `timings`
   (prompt_per_second, predicted_per_second, draft_n, draft_n_accepted).
   Prompts are unique per (depth, repeat) so the server prompt cache never
-  serves a repeat. With `repeats = N` the N requests at a depth are
+  serves a repeat, and byte-identical for every candidate. With `repeats = N` the N requests at a depth are
   averaged into one row (mean pp and tg; draft counts are pooled, so the
   acceptance rate is over all drafted tokens). A depth is only recorded
   once all its repeats completed.
@@ -203,6 +236,18 @@ memory-bound and barely notices (5.2 t/s at 2277 MHz, 5.15 at 1729).
 Each run directory carries a manifest: model, llama.cpp build (number +
 commit, captured from the tool output/logs), config text, and results.
 `compare` relies on candidate names + depths lining up between runs.
+
+### The tier-2 prompt
+
+What tier 2 sends has to be generic (no corpus, nothing tied to a model), repeatable (the same bytes for every candidate and every re-run), and close enough to real work that speculative decoding gets a fair test, because n-gram speculation is only as good as the overlap between what the model writes and what is already in context.
+
+The prompt is a Go-looking source file generated from a fixed seed (`promptgen.go`).  It has the shape of real code: a handful of function forms that repeat inside the file, with names that recur.  The names are made from syllables drawn from a stream seeded by `(depth, repeat)` and nothing else, so every candidate measuring a depth sends identical bytes, a re-run sends the same bytes again, and the stream is a hand-written splitmix64 because `math/rand` does not promise to stay the same between Go versions.  The depth is met through the server's own tokenizer (`/tokenize`): the invented identifiers cost about 2.3 characters per token, so a character budget would land far off.  Without `/tokenize` it falls back to that ratio and the row records the true `prompt_n`.
+
+`task` in `[tier2]` is what the prompt ends with.  `continue` (the default) stops after a function and the model writes more of the file, which is what an agent mostly does.  `copy` ends by asking for the file again from its first line, the best case for n-gram speculation.  The prompt version and the task are part of the fingerprint, so a run measured with another prompt is measured again on resume instead of being compared with.
+
+Why not one repeated sentence, as the first version did: ngram-mod keeps one table of tokens shared by every request and never clears it, so each request's acceptance depended on the ones before it.  On Inkling-2 the same 8k prompt drafted 35 tokens (12 accepted) on a fresh server, none with a different header digit, 53 (1 accepted) after a 1k request, and 58 (all accepted, 3.6x the speed) the second time it was sent.  With per-request-unique files that is gone: the same ladder run forward and in reverse drafts and accepts exactly the same tokens at every depth, a request on a fresh server matches the same request in the middle of a ladder, and a re-run is identical (the tg moves only with the clock).
+
+What it does not give you is a smooth curve.  How much of the file the model reproduces depends on which functions it writes: four different 4k files accepted 16%, 38%, 18% and 24% of their drafts, and the same two 8k files in the `copy` task accepted 51% and 99%.  So an n-gram row is a fair way to rank candidates against each other, since they all get the same file, and it is a noisy sample of "continuing code" that you should not extrapolate (screening never does) or read as your own workload's speed.  Raise `repeats` to average over more files.
 
 ### Making a sweep faster
 
@@ -231,7 +276,10 @@ as a number.
 **n-gram speculation is never extrapolated.**  A candidate whose `spec-type`
 is `ngram-*` (or `auto` on a model without MTP) is always taken deeper, does
 not use up `-promote`, and shows `-` instead of a prediction.  Its tg is not
-a function of depth: in the same re-run the n-gram candidate's acceptance
+a function of depth: acceptance depends on which functions the model happens
+to write, so four different 4k files accepted 16%, 38%, 18% and 24%.  With the
+first, repeated-sentence prompt it was worse, because requests also leaked
+into each other (see "The tier-2 prompt"): in one re-run the n-gram candidate's acceptance
 went 0.59, 0.02, 0.15, 0.60 across the depths, the fit predicted 3.80 t/s at
 65536, and it measured 9.43 (the best of the three).  Left to the fit it
 would have been dropped.  Draft-model speculation (`draft-mtp`) does not
@@ -263,9 +311,7 @@ not always a no-op: if the leader came in below another candidate's
 prediction, that candidate is promoted the next time the same command runs
 (on Inkling-2, `spec-ngram` at 11.38 predicted against the leader's measured
 9.34). That is deliberate - the measurement is the new information - and
-`-promote` only caps the first round. Tier 1 is not screened (its depths are already shallow), and the synthetic
-tier-2 prompts inflate speculative acceptance at depth (see the notes), so
-read spec candidates' deep numbers as relative.
+`-promote` only caps the first round. Tier 1 is not screened (its depths are already shallow).
 
 After a screened run only the finalists have deep rows, so `emit` ranks at
 the deepest depth *everyone* has by default and says so on stderr; use
@@ -311,9 +357,7 @@ parent's flags), an inherit cycle, a duplicate `[section]`, or
 
     [tier2]
     depths = 4096, 16384, 65536, 131072, 262144
-    gen = 64
-    repeats = 1
-    warmup = true
+    task = continue             # or: copy (see "The tier-2 prompt")
 
     [baseline]
     n-gpu-layers = all
@@ -416,7 +460,7 @@ patching a sweep trivial - add a depth to the config, re-run, done.
 
 Rows are only kept while they still describe the candidate: each phase
 stores a fingerprint of the resolved flags plus its workload settings
-(`pp`/`gen`/`repeats`/`warmup`), and a candidate edited since is
+(`pp`/`gen`/`repeats`/`warmup`/`task`, and the generator's version), and a candidate edited since is
 re-measured in that phase (the run says so) instead of silently
 attributing old numbers to new flags. Changing only the depths never
 invalidates anything. Runs written before fingerprints existed are
@@ -498,20 +542,8 @@ Then rebuild the image with the different compile flags (e.g.
   compilation is handled by the warmup; set `repeats = 2` in [tier2] for
   tighter numbers - the repeats are averaged - at the cost of prefill
   time).
-- The synthetic tier2 prompts are repetitive, which inflates ngram spec
-  acceptance (and makes pp look faster than real prompts). draft-mtp
-  acceptance is largely unaffected. Read spec results as relative, and
-  re-check the winner in real use.
-- ngram-mod's acceptance is also history-dependent, not just inflated: it
-  keeps a table of tokens seen across requests, so on Inkling-2 the same 8k
-  prompt drafted 35 tokens (12 accepted) on a fresh server, none at all with
-  a different header digit ("Benchmark sample 2-1." vs "3-1."), 53 (1
-  accepted) after an earlier request, and 58 (all accepted, 3.6x the speed)
-  the second time it was sent.  The runs are reproducible (the same sequence
-  gives the same numbers) and the warm-up does not change them (acceptance
-  was identical with it off and on), but an ngram number depends on the
-  exact ladder, order and repeats it was measured with, and says little
-  about real prompts.  Compare ngram candidates only within one run.
+- n-gram speculation numbers measure "continuing a source file" (or copying one), which is neither your workload nor a worst case: see "The tier-2 prompt" for what they do and do not say.  draft-mtp acceptance is largely unaffected by the text.
+- tier2 `gen` defaults to 256 because n-gram speculation needs room: with `spec-ngram-mod-n-min 48`, 64 tokens is one or two drafts at most, so tg is quantized by whether a draft landed.  It costs about 23 s per request at 11 t/s instead of 6 s; set `gen = 64` in [tier2] for a quicker, rougher sweep.
 - tier1 (llama-bench) measures without the server layer; expect small
   differences from tier2 for the same flags.  Its pp differs more than its tg, since it times a chunk at the depth
   and not a whole prefill (see "How a sweep works").

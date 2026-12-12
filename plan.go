@@ -600,7 +600,7 @@ func cmdPlan(args []string) error {
 	c("depths = %s", joinInts(t1Depths))
 	c("")
 	c("[tier2]")
-	c("gen = 64")
+	c("gen = 256")
 	c("repeats = 1")
 	c("warmup = true")
 	c("depths = %s", joinInts(ladder(ctxSize, 4096)))

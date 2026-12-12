@@ -259,13 +259,17 @@ func promoteSet(m *RunManifest, cfg *Config, cands []*Candidate, screen, maxN in
 
 // historyDependent reports whether the candidate's tg is not a smooth
 // function of depth, so extrapolating it is meaningless.  That is n-gram
-// speculation: ngram-mod keeps a table of tokens it has seen across requests,
-// so the same 8k prompt drafted 35 tokens (12 accepted) on a fresh server,
-// none at all with a different header digit, 53 (1 accepted) after an earlier
-// request, and 58 (all accepted, 3.6x the speed) the second time it was sent.
-// On Inkling-2 the fit predicted 3.80 t/s at 65k for a candidate that then
-// measured 9.43, with acceptance 0.59, 0.02, 0.15, 0.60 across the shallow
-// depths.  Model-based speculation (draft-mtp) does not have this problem.
+// speculation.  With the first prompt (one sentence repeated) the cause was
+// ngram-mod's table of tokens shared across requests: the same 8k prompt
+// drafted 35 tokens (12 accepted) on a fresh server, 53 (1 accepted) after an
+// earlier request, and 58 (all accepted, 3.6x the speed) the second time it
+// was sent.  On Inkling-2 the fit predicted 3.80 t/s at 65k for a candidate
+// that then measured 9.43, with acceptance 0.59, 0.02, 0.15, 0.60 across the
+// shallow depths.  The generated prompt (promptgen.go) removed that leak, but
+// not the dependence on content: how much of the file the model reproduces
+// depends on which functions it writes (four 4k files accepted 16%, 38%, 18%
+// and 24%), so it still is not a curve in depth.  Model-based speculation
+// (draft-mtp) does not have this problem.
 func historyDependent(m *RunManifest, cfg *Config, c *Candidate) bool {
 	f := cfg.resolved(c, 0)
 	if f == nil {
