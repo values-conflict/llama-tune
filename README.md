@@ -155,7 +155,13 @@ change that lowers every number, so this tool does not ask for it.
         deepest depth every candidate measured; with -depth N only the
         candidates that have a row at exactly N take part, and the
         others are listed on stderr. Rank by -metric tg (default) or pp;
-        -candidate NAME prints a specific candidate instead.
+        -candidate NAME prints a specific candidate instead. The block
+        starts with the model (hf = ..., or model = ... for a local file)
+        so -section can rename it, and leaves out the tuning of a
+        speculator the winner does not use (spec-ngram-mod-* under
+        spec-type = none, spec-draft-* under ngram-mod). It holds only what
+        the sweep configured: sampling, reasoning and the like are not
+        benchmarked, so merge them in from your existing block.
 
     llama-tune compare <runA> <runB>
         Align two runs cell by cell (same candidate + depth) and print

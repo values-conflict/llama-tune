@@ -172,7 +172,7 @@ func TestRunEmitOutput(t *testing.T) {
 	if err := runEmit([]string{"-run", dir, "-depth", "65536"}, &out, &errOut); err != nil {
 		t.Fatal(err)
 	}
-	want := "[org/m:q4]\nctx-size = 4096\njinja = true\nthreads = 16\nflash-attn = true\n"
+	want := "[org/m:q4]\nhf = org/m:q4\nctx-size = 4096\njinja = true\nthreads = 16\nflash-attn = true\n"
 	if out.String() != want {
 		t.Errorf("stdout:\n%s\nwant:\n%s", out.String(), want)
 	}
@@ -218,5 +218,98 @@ func TestChainFlagKeys(t *testing.T) {
 	}
 	if got := chainFlagKeys(cfg, fast); !reflect.DeepEqual(got, []string{"threads", "flash-attn"}) {
 		t.Errorf("parents first, no duplicates: %v", got)
+	}
+}
+
+// A candidate that inherits from a speculating baseline and turns speculation
+// off used to emit the baseline's speculator tuning too: keys that configure
+// nothing, and that read as if the block still speculated.
+func TestEmitDropsSpeculatorTuningWhenSpeculationIsOff(t *testing.T) {
+	const cfgText = `
+hf = org/m:q4
+ctx-size = 4096
+
+[baseline]
+threads = 12
+spec-type = ngram-mod
+spec-ngram-mod-n-min = 48
+spec-ngram-mod-n-max = 64
+
+[baseline-nospec]
+inherit = baseline
+spec-type = none
+
+[spec-ngram]
+inherit = baseline-nospec
+spec-type = ngram-mod
+spec-ngram-mod-n-min = 32
+`
+	m := &RunManifest{Model: "org/m:q4", ConfigText: cfgText, Candidates: []CandidateResult{
+		{Name: "baseline", T2: []DepthResult{row(4096, 100, 8)}},
+		{Name: "baseline-nospec", T2: []DepthResult{row(4096, 100, 10)}},
+		{Name: "spec-ngram", T2: []DepthResult{row(4096, 100, 9)}},
+	}}
+	dir := t.TempDir()
+	if err := writeRun(dir, m); err != nil {
+		t.Fatal(err)
+	}
+	emit := func(args ...string) string {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		if err := runEmit(append([]string{"-run", dir}, args...), &out, &errOut); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+
+	got := emit()
+	if want := "[org/m:q4]\nhf = org/m:q4\nctx-size = 4096\nthreads = 12\nspec-type = none\n"; got != want {
+		t.Errorf("speculation off:\n%s\nwant:\n%s", got, want)
+	}
+	// speculation on keeps what it was tuned with, the candidate's own value first
+	got = emit("-candidate", "spec-ngram")
+	if !strings.Contains(got, "spec-type = ngram-mod\n") || !strings.Contains(got, "spec-ngram-mod-n-min = 32\n") ||
+		!strings.Contains(got, "spec-ngram-mod-n-max = 64\n") {
+		t.Errorf("speculation on lost its tuning:\n%s", got)
+	}
+	// the model survives a renamed section
+	if got = emit("-section", "mine"); !strings.HasPrefix(got, "[mine]\nhf = org/m:q4\n") {
+		t.Errorf("renamed section:\n%s", got)
+	}
+
+	// a local file is a model =, not an hf =
+	m.Model = "/models/m.gguf"
+	m.ConfigText = strings.Replace(cfgText, "hf = org/m:q4", "model = /models/m.gguf", 1)
+	if err := writeRun(dir, m); err != nil {
+		t.Fatal(err)
+	}
+	if got = emit("-section", "mine"); !strings.HasPrefix(got, "[mine]\nmodel = /models/m.gguf\n") || strings.Contains(got, "hf =") {
+		t.Errorf("local model:\n%s", got)
+	}
+}
+
+func TestSpecKeyUnused(t *testing.T) {
+	for _, tc := range []struct {
+		key, spec string
+		unused    bool
+	}{
+		{"spec-draft-n-max", "none", true},
+		{"spec-ngram-mod-n-min", "none", true},
+		{"spec-draft-n-max", "ngram-mod", true}, // the MTP tuning a swapped-in n-gram candidate inherited
+		{"spec-ngram-mod-n-max", "draft-mtp", true},
+		{"spec-draft-n-max", "draft-mtp", false},
+		{"spec-draft-n-max", "draft-mtp,ngram-mod", false},
+		{"spec-ngram-mod-n-max", "draft-mtp,ngram-mod", false},
+		{"spec-ngram-map-k-size-n", "ngram-map-k4v", false},
+		{"spec-ngram-simple-size-n", "ngram-mod", true},
+		{"spec-type", "none", false},
+		{"spec-something-new", "none", false}, // not known, so kept
+		{"threads", "none", false},
+		{"spec-draft-n-max", "", false},
+		{"spec-draft-n-max", "auto", false},
+	} {
+		if got := specKeyUnused(tc.key, tc.spec); got != tc.unused {
+			t.Errorf("specKeyUnused(%q, %q) = %v, want %v", tc.key, tc.spec, got, tc.unused)
+		}
 	}
 }

@@ -208,13 +208,34 @@ func runEmit(args []string, stdout, stderr io.Writer) error {
 		seen[k] = true
 		fmt.Fprintf(stdout, "%s = %s\n", k, v)
 	}
-	for _, k := range cfg.DefaultKeys {
+	// The section name is only a name (-section renames it), so say which model
+	// the block is for, the way the router's own examples do.
+	model := cfg.Model
+	if model == "" {
+		model = m.Model
+	}
+	if isHFRef(model) {
+		printKey("hf", model)
+	} else if model != "" {
+		printKey("model", model)
+	}
+	// A speculator's tuning only configures it when its type is in spec-type: a
+	// candidate that turned speculation off, or swapped one speculator for
+	// another, inherits keys from the baseline that configure nothing and read
+	// as if they did.
+	emitKey := func(k string) {
+		if specKeyUnused(k, best.Flags["spec-type"]) {
+			return
+		}
 		printKey(k, best.Flags[k])
+	}
+	for _, k := range cfg.DefaultKeys {
+		emitKey(k)
 	}
 	// keys from the inherit chain (parents first), skipping defaults
 	for _, k := range chainFlagKeys(cfg, best.Cand) {
 		if _, ok := cfg.Defaults[k]; !ok {
-			printKey(k, best.Flags[k])
+			emitKey(k)
 		}
 	}
 
@@ -261,4 +282,37 @@ func chainFlagKeys(cfg *Config, cand *Candidate) []string {
 	}
 	walk(cand, 0)
 	return out
+}
+
+// specKeyUnused reports whether a speculator's tuning flag configures nothing
+// under specType (the comma-separated --spec-type).  Only the tuning of a
+// speculator that is known and absent counts; every other key, and every
+// spec-type this does not recognise, is kept.
+func specKeyUnused(key, specType string) bool {
+	if specType == "" || specType == "auto" {
+		return false // not settled: leave the config as written
+	}
+	var types []string
+	for _, t := range strings.Split(specType, ",") {
+		types = append(types, strings.TrimSpace(t))
+	}
+	has := func(match func(string) bool) bool {
+		for _, t := range types {
+			if match(t) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case strings.HasPrefix(key, "spec-draft-"):
+		return !has(func(t string) bool { return strings.HasPrefix(t, "draft") })
+	case strings.HasPrefix(key, "spec-ngram-mod-"):
+		return !has(func(t string) bool { return t == "ngram-mod" })
+	case strings.HasPrefix(key, "spec-ngram-simple-"):
+		return !has(func(t string) bool { return t == "ngram-simple" })
+	case strings.HasPrefix(key, "spec-ngram-map-"):
+		return !has(func(t string) bool { return strings.HasPrefix(t, "ngram-map") })
+	}
+	return false
 }
